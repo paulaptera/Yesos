@@ -4,9 +4,9 @@ format: pdf
 editor: visual
 ---
 
-## Regiones florísticas
+## Floristic regions
 
-Lo primero que vamos a hacer es separar de la capa original las diferentes regiones florísticas que son objeto de estudio en nuestro caso. Para ello primero cargaremos el shapefile y procederemos a agrupar por regiones. Todo ello siguiendo el artículo de –\>
+The first thing we are going to do is extract the different floristic regions under study from the original layer. To do this, we will first load the shapefile and proceed to group by regions. All of this follows the article by –\>
 
 Loidi, J., & Vynokurov, D. (2024). The biogeographical kingdoms and regions of the world. Mediterranean Botany, 45(2), e92333. <https://doi.org/10.5209/mbot.92333>
 
@@ -77,11 +77,11 @@ sf_use_s2(TRUE)
 
 ```
 
-- Hay que definir cuales son las regiones que vamos a usar. Después ver cómo eliminar los puntos de las especies que nos sobran. Nos vamos a quedar finalmente con las capas resultantes de la superposición de la distribución de las especies seleccionadas y las capas de las regiones florísticas.
+- We need to define which regions we are going to use. Then, we will see how to remove the excess species occurrence points. Finally, we will keep the resulting layers from overlaying the distribution of the selected species and the floristic region layers.
 
-### Regiones florísticas del estudio
+### Floristic regions of the studyFloristic regions of the study
 
-En nuestro estudio tenemos concretamente X zonas de estudio:
+In our study, we specifically have X study areas:
 
 - Mediterranean region –\> 5
 
@@ -125,17 +125,17 @@ En nuestro estudio tenemos concretamente X zonas de estudio:
 
   - North American Atlantic –\> 9 ????????
 
-ATENCIÓN!! De momento, **India** y **Turquía** no comparten todas sus regiones protegidas.
+WARNING!! At the moment, India and Turkey do not share all of their protected areas.
 
-### Mediterráneo
+### Mediterranean
 
-Primero desde protectedplanet.net me descargo tan solo los paises que entran dentro de la región florística mediterránea. Lo visualizo en QGIS primero y luego desde la web voy una a una descargando.
+First, from protectedplanet.net, I download only the countries that fall within the Mediterranean floristic region. I view it in QGIS first and then download them one by one from the website.
 
-UNEP-WCMC and IUCN (2026), Protected Planet: The World Database on Protected Areas (WDPA) and World Database on Other Effective Area-based Conservation Measures (WD-OECM) \[Online\], May 2026, Cambridge, UK: UNEP-WCMC and IUCN. Available at: [www.protectedplanet.net](http://protectedplanet.net/ "Visit Protected Planet").
+UNEP-WCMC and IUCN (2026), Protected Planet: The World Database on Protected Areas (WDPA) and World Database on Other Effective Area-based Conservation Measures (WD-OECM) \[Online\], May 2026, Cambridge, UK: UNEP-WCMC and IUCN. Available at: [www.protectedplanet.net](www.protectedplanet.net).
 
-Para la región mediterránea me descargo: Portugal, España, Francia, Italia, Croatia, Albania, Grecia, Marruecos, Chipre, Siria, Líbano, Israel, Palestina, Libia, Túnez, Algeria y Turquía.
+For the Mediterranean region, I download: Portugal, Spain, France, Italy, Croatia, Albania, Greece, Morocco, Cyprus, Syria, Lebanon, Israel, Palestine, Libya, Tunisia, Algeria, and Turkey.
 
-Vamos a leer los shapefiles de cada pais primero. El problema es que no tengo siempre polígonos, también hay puntos.
+We are going to read the shapefiles for each country first. The issue is that I do not always have polygons; there are also points.
 
 ```{r}
 
@@ -237,7 +237,7 @@ st_write(
 
 ### Australia
 
-Lo mismo pero con australia.
+The same thing, but with Australia.
 
 ```{r}
 

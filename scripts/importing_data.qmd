@@ -574,47 +574,47 @@ First, I read the table from the previous step and keep only the taxa marked as 
 
 ```{r}
 # ==========================================================
-# DOWNLOAD ONE CSV PER SPECIES FROM GBIF
+# DESCARGAR UN CSV POR ESPECIE DESDE GBIF
 # ==========================================================
 
-# I read the table from the previous step
+# Leo la tabla del paso anterior
 tabla_final <- read_csv(
   here("dataset", "verificacion_gbif", "tabla_estado_taxonomico.csv"),
   show_col_types = FALSE
 )
 
-# I keep only the accepted names (one of each)
+# Me quedo solo con los nombres aceptados (uno de cada)
 accepted_taxa <- tabla_final %>%
   filter(resultado == "ACCEPTED") %>%
   pull(name_found_gbif) %>%
   unique()
 
-cat("Accepted taxa to download:", length(accepted_taxa), "\n")
+cat("Taxones aceptados a descargar:", length(accepted_taxa), "\n")
 
-# Folder where I save one CSV per taxon
+# Carpeta donde guardo un CSV por taxón
 out_dir <- here("dataset", "csv_distribution_species")
 dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
 
-# Here I keep the taxa that fail because of the connection
+# Aquí guardo los taxones que fallan por la conexión
 failed <- character(0)
 
 for (i in seq_along(accepted_taxa)) {
   
   taxon <- accepted_taxa[i]
   
-  # File name from the taxon name: spaces and symbols become "_"
+  # Nombre del archivo a partir del nombre del taxón: los espacios y símbolos pasan a "_"
   file_name <- taxon %>%
     str_replace_all("[[:punct:]\\s]+", "_") %>%
     str_remove("_$")
   csv_path <- file.path(out_dir, paste0(file_name, ".csv"))
   
-  # If I already downloaded it (for example, I had to restart the loop), I skip it
+  # Si ya lo he descargado (por ejemplo, tuve que reiniciar el bucle), lo salto
   if (file.exists(csv_path)) next
   
   cat(sprintf("[%d/%d] %s\n", i, length(accepted_taxa), taxon))
   
-  # I ask GBIF only for preserved specimens.
-  # If the connection fails, tryCatch gives me NULL and the loop keeps going.
+  # Le pido a GBIF solo especímenes preservados.
+  # Si falla la conexión, tryCatch me devuelve NULL y el bucle sigue.
   occ <- tryCatch(
     occ_search(
       scientificName = taxon,
@@ -625,27 +625,27 @@ for (i in seq_along(accepted_taxa)) {
   )
   
   if (is.null(occ)) {
-    cat("  -> connection error\n")
+    cat("  -> error de conexión\n")
     failed <- c(failed, taxon)
     
   } else if (is.null(occ$data) || nrow(occ$data) == 0) {
-    cat("  -> no preserved specimens in GBIF\n")
+    cat("  -> sin especímenes preservados en GBIF\n")
     
   } else {
     write.csv(occ$data, csv_path, row.names = FALSE, fileEncoding = "UTF-8")
-    cat(sprintf("  -> saved (%d records)\n", nrow(occ$data)))
+    cat(sprintf("  -> guardado (%d registros)\n", nrow(occ$data)))
     
-    # GBIF search cannot give more than 100,000 records, so I warn myself
-    if (nrow(occ$data) >= 100000) cat("  -> WARNING: 100,000 limit reached, records may be missing\n")
+    # La búsqueda de GBIF no da más de 100.000 registros, así que me aviso
+    if (nrow(occ$data) >= 100000) cat("  -> AVISO: se alcanzó el límite de 100.000, pueden faltar registros\n")
   }
   
-  # Short pause to be kind to the GBIF servers
+  # Pausa corta para no agobiar a los servidores de GBIF
   Sys.sleep(0.2)
 }
 
-cat("\nDone! CSV files are in:", out_dir, "\n")
+cat("\n¡Listo! Los archivos CSV están en:", out_dir, "\n")
 if (length(failed) > 0) {
-  cat("These taxa failed (run the loop again to retry them):\n")
+  cat("Estos taxones han fallado (vuelve a lanzar el bucle para reintentarlos):\n")
   print(failed)
 }
 ```
@@ -653,11 +653,12 @@ if (length(failed) > 0) {
 At the end, I add two columns to the table: `csv_file` (the name of the CSV file of each taxon) and `has_specimens` (TRUE if GBIF has preserved specimens for that taxon, FALSE if not, and NA if the taxon was not accepted and I did not try to download it).
 
 ```{r}
+
 # ==========================================================
-# MARK WHICH TAXA HAVE PRESERVED SPECIMENS
+# MARCAR QUÉ TAXONES TIENEN ESPECÍMENES PRESERVADOS
 # ==========================================================
 
-# File name that each accepted taxon should have (same rule as in the download loop)
+# Nombre de archivo que debería tener cada taxón aceptado (misma regla que en el bucle de descarga)
 tabla_final <- tabla_final %>%
   mutate(
     csv_file = if_else(
@@ -665,36 +666,141 @@ tabla_final <- tabla_final %>%
       paste0(str_remove(str_replace_all(name_found_gbif, "[[:punct:]\\s]+", "_"), "_$"), ".csv"),
       NA_character_
     ),
-    # TRUE = I have its CSV | FALSE = accepted but no preserved specimens | NA = not downloaded
+    # TRUE = tengo su CSV | FALSE = aceptado pero sin especímenes preservados | NA = no se descargó
     has_specimens = if_else(resultado == "ACCEPTED", csv_file %in% list.files(out_dir), NA)
   )
 
-# I save the table again so the next steps can use the new columns
+# Vuelvo a guardar la tabla para que los pasos siguientes puedan usar las columnas nuevas
 write_excel_csv(
   tabla_final,
   here("dataset", "verificacion_gbif", "tabla_estado_taxonomico.csv")
 )
 ```
 
+## Make sure each record belongs to only one taxon
+
+Every record in GBIF has its own unique number, called \`gbifID\`. After downloading my taxa, I found that some records appeared in two files at the same time: 303 records in total (0.28% of all records). This happened in only three species that have several varieties in my list: *Anulocaulis leiosolenus*, *Acleisanthes lanceolata* and *Verbesina zaragosana*. For example, a specimen of *Anulocaulis leiosolenus var. gypsogenus* was also in the file of *var.* *leiosolenus*, which is the "nominal" variety, the one that repeats the name of the species. If I did nothing, the same specimen would be drawn in the map for two different taxa.
+
+To fix it, I use this rule: a record identified as a specific variety belongs to that variety, and not to the nominal one. The code does these steps:
+
+1\. It copies all the downloaded CSV files to a new folder, so the original files are never changed.
+
+2\. It finds the nominal varieties that have sister varieties in my list.
+
+3\. It reads the \`gbifID\` of the records of the sister varieties.
+
+4\. It removes those records from the copy of the nominal variety.
+
+5\. It saves a small table with how many records it removed from each file.
+
+6\. It checks that no \`gbifID\` is repeated in any file (the result should be 0).
+
+All the other files stay exactly the same. From this point, I use the new folder \`csv_distribution_species_unique\` as the starting data for the next steps.
+
+```{r}
+
+# ==========================================================
+# PASO 3: QUE CADA REGISTRO PERTENEZCA A UN SOLO TAXÓN
+# ==========================================================
+
+# Al descargar una subespecie o variedad "nominal" (la que repite el nombre de la especie, p. ej. var. leiosolenus), GBIF a veces me da también registros de sus variedades hermanas. Esos registros los quito de la nominal, porque pertenecen a la hermana.
+
+raw_dir  <- here("dataset", "csv_distribution_species")
+uniq_dir <- here("dataset", "csv_distribution_species_unique")
+dir.create(uniq_dir, showWarnings = FALSE, recursive = TRUE)
+
+tabla_final <- read_csv(
+  here("dataset", "verificacion_gbif", "tabla_estado_taxonomico.csv"),
+  show_col_types = FALSE
+)
+
+# Taxones aceptados que tienen CSV (mismo nombre de archivo que en la descarga)
+taxa <- tabla_final %>%
+  filter(resultado == "ACCEPTED") %>%
+  distinct(name_found_gbif, .keep_all = TRUE) %>%
+  mutate(
+    csv_file = paste0(str_remove(str_replace_all(name_found_gbif, "[[:punct:]\\s]+", "_"), "_$"), ".csv"),
+    parent_species = paste(genus, specificEpithet)   # p. ej. "Anulocaulis leiosolenus"
+  ) %>%
+  filter(csv_file %in% list.files(raw_dir))
+
+# Nominales: el infraepíteto es igual que el epíteto de la especie
+nominales <- taxa %>%
+  filter(rank != "SPECIES", tolower(infraspecificEpithet) == tolower(specificEpithet))
+
+# Hermanas: el resto de subespecies/variedades de la misma especie
+hermanas <- taxa %>%
+  filter(rank != "SPECIES", tolower(infraspecificEpithet) != tolower(specificEpithet)) %>%
+  group_by(parent_species) %>%
+  summarise(sister_files = list(csv_file), .groups = "drop")
+
+to_fix <- nominales %>% inner_join(hermanas, by = "parent_species")
+cat("Taxones nominales con hermanas en mi lista:", nrow(to_fix), "\n")
+
+# 1) Copio TODOS los archivos originales a la carpeta nueva, sin tocarlos
+invisible(file.copy(list.files(raw_dir, pattern = "\\.csv$", full.names = TRUE), uniq_dir, overwrite = TRUE))
+
+# 2) Solo reescribo los nominales a los que haya que quitar registros
+log_list <- list()
+
+for (i in seq_len(nrow(to_fix))) {
+  
+  nom_file <- to_fix$csv_file[i]
+  
+  # Todo como texto, para que números y fechas no cambien al guardar de nuevo
+  datos <- read.csv(file.path(raw_dir, nom_file), colClasses = "character", encoding = "UTF-8")
+  
+  # gbifID de todos los registros de sus hermanas
+  sister_ids <- unlist(lapply(to_fix$sister_files[[i]], function(sf) {
+    read_csv(file.path(raw_dir, sf), col_select = gbifID,
+             col_types = cols(gbifID = col_character()))$gbifID
+  }))
+  
+  n_before  <- nrow(datos)
+  datos     <- datos[!datos$gbifID %in% sister_ids, ]
+  n_removed <- n_before - nrow(datos)
+  
+  log_list[[i]] <- data.frame(csv_file = nom_file, n_before = n_before,
+                              n_removed = n_removed, n_after = nrow(datos))
+  if (n_removed == 0) next   # no hay solape, dejo el archivo como estaba
+  
+  cat(sprintf("%s: quitados %d de %d registros\n", nom_file, n_removed, n_before))
+  
+  if (nrow(datos) == 0) {
+    file.remove(file.path(uniq_dir, nom_file))   # no le queda nada
+  } else {
+    write.csv(datos, file.path(uniq_dir, nom_file), row.names = FALSE, fileEncoding = "UTF-8")
+  }
+}
+
+write.csv(bind_rows(log_list), here("dataset", "verificacion_gbif", "gbifID_removed_from_nominal.csv"), row.names = FALSE)
+
+# Comprobación: ningún gbifID debería repetirse entre todos los archivos (debe dar 0)
+all_ids <- unlist(lapply(list.files(uniq_dir, pattern = "\\.csv$", full.names = TRUE), function(x) {
+  read_csv(x, col_select = gbifID, col_types = cols(gbifID = col_character()))$gbifID
+}))
+cat("gbifID repetidos entre todos los archivos (debería ser 0):", sum(duplicated(all_ids)), "\n")
+```
+
 ## Clean the coordinates with CoordinateCleaner
 
 GBIF records are not perfect, and many of them have wrong coordinates. In this step I clean them, taxon by taxon, using the package CoordinateCleaner. I remove records that:
 
-- are at (0, 0) ("zeros").
-
+- are at or near (0, 0) ("zeros").
 - have the same value in latitude and longitude, which is probably a typing mistake ("equal").
-
-- are exactly on a country capital ("capitals").
-
-- are in the centre of a country or region, which is a default place and not the real one ("centroids").
-
-- are on museums, herbaria or universities, because that is where the specimen is kept and not where it was collected ("institutions").
-
+- are close to a country capital ("capitals").
+- are close to the centre of a country or region, which is a default place and not the real one ("centroids").
+- are close to museums, herbaria or universities, because that is where the specimen is kept and not where it was collected ("institutions").
 - are in the sea ("seas").
-
 - are isolated and very far from the rest of the records of the same species ("outliers").
 
-First, I keep only the records that have coordinates. Then I run the tests and save a new CSV with the records that passed all of them, in a new folder. At the end, I also save a summary table that shows, for each taxon, how many records each test removed.
+For the tests "capitals", "centroids" and "institutions", I use the default distances of the package.
+
+First, I keep only the records that have coordinates. Then I run the tests and save a new CSV with the records that passed all of them, in a new folder. The "outliers" test needs enough data to work, so I only run it for taxa with at least 7 different locations. If a taxon has no coordinates, or no record passes the tests, it does not get a clean file, but it still appears in the summary.
+
+At the end, I save a summary table. For each taxon, it shows the status (`ok`, `all_removed`, `no_coordinates` or `error`), how many records it had, how many had coordinates, how many different locations, how many I kept, and how many records each test flagged. One record can fail more than one test, so the flagged numbers can be bigger than the number of removed records.
+
+For the "seas" test, I use a detailed coastline (Natural Earth, scale 1:10m) and a tolerance of 10 km. Many GBIF records are placed in the centre of a 1 km or 10 km grid cell, so a real coastal plant can end up a few kilometres inside the sea. With this tolerance I keep these records and I still remove clear mistakes, for example points in the middle of the ocean.
 
 ```{r}
 
@@ -703,9 +809,19 @@ First, I keep only the records that have coordinates. Then I run the tests and s
 # ==========================================================
 
 # Folders: raw CSV files in, clean CSV files out
-raw_dir   <- here("dataset", "csv_distribution_species")
+raw_dir   <- here("dataset", "csv_distribution_species_unique")
 clean_dir <- here("dataset", "csv_distribution_species_clean")
 dir.create(clean_dir, showWarnings = FALSE, recursive = TRUE)
+
+# I empty the clean folder so no old files stay there from a previous run
+file.remove(list.files(clean_dir, pattern = "\\.csv$", full.names = TRUE))
+
+# My first summary (sea test without tolerance) keeps a clear name.
+# If it was already renamed, this does nothing.
+old_summary <- here("dataset", "cleaning_summary.csv")
+if (file.exists(old_summary)) {
+  file.rename(old_summary, here("dataset", "verificacion_gbif", "cleaning_summary_sea0.csv"))
+}
 
 csv_files <- list.files(raw_dir, pattern = "\\.csv$", full.names = TRUE)
 if (length(csv_files) == 0) stop("No CSV files found in: ", raw_dir)
@@ -725,13 +841,23 @@ for (f in csv_files) {
   
   # I read gbifID as text so these long numbers never change
   occ <- read.csv(f, colClasses = c(gbifID = "character"), encoding = "UTF-8")
+  n_total <- nrow(occ)   # all records in the file, with or without coordinates
   
   # CoordinateCleaner fails with NAs, so I keep only records with coordinates
   occ <- occ[!is.na(occ$decimalLongitude) & !is.na(occ$decimalLatitude), ]
   if (nrow(occ) == 0) {
     cat("  -> no coordinates, skipping\n")
+    cleaning_log[[taxon]] <- data.frame(
+      taxon = taxon, status = "no_coordinates",
+      n_total = n_total, n_with_coords = 0, n_unique = 0, n_kept = 0
+    )
     next
   }
+  
+  # The outlier test needs enough different locations (the package says at least 7)
+  n_unique <- nrow(unique(occ[, c("decimalLongitude", "decimalLatitude")]))
+  my_tests <- c("zeros", "equal", "capitals", "centroids", "institutions", "seas")
+  if (n_unique >= 7) my_tests <- c(my_tests, "outliers")
   
   # Run the tests. If something fails, I print why and go to the next taxon.
   res <- tryCatch(
@@ -740,8 +866,9 @@ for (f in csv_files) {
       lon = "decimalLongitude",
       lat = "decimalLatitude",
       species = "species",
-      tests = c("zeros", "equal", "capitals", "centroids", "institutions", "seas", "outliers"),
-      seas_ref = sea_ref,   # the detailed coastline I downloaded above
+      tests = my_tests,
+      seas_ref = sea_ref,    # the detailed coastline I downloaded above
+      seas_buffer = 10000,   # tolerance in meters: many GBIF records are georeferenced to 1 km / 10 km grid cells
       verbose = FALSE
     ),
     error = function(e) {
@@ -749,7 +876,13 @@ for (f in csv_files) {
       NULL
     }
   )
-  if (is.null(res)) next
+  if (is.null(res)) {
+    cleaning_log[[taxon]] <- data.frame(
+      taxon = taxon, status = "error",
+      n_total = n_total, n_with_coords = nrow(occ), n_unique = n_unique, n_kept = NA
+    )
+    next
+  }
   
   # Each test adds a TRUE/FALSE column that starts with "." (FALSE = flagged).
   # I count how many records each test flagged (one record can fail several tests).
@@ -761,7 +894,10 @@ for (f in csv_files) {
   
   cleaning_log[[taxon]] <- data.frame(
     taxon = taxon,
+    status = if (nrow(clean) > 0) "ok" else "all_removed",
+    n_total = n_total,
     n_with_coords = nrow(occ),
+    n_unique = n_unique,
     n_kept = nrow(clean),
     as.list(flagged)
   )
@@ -774,91 +910,71 @@ for (f in csv_files) {
   }
 }
 
-# One summary table for all taxa
+# One summary table for all taxa (this one is the 10 km version)
 cleaning_summary <- bind_rows(cleaning_log)
-write.csv(cleaning_summary, here("dataset", "cleaning_summary.csv"), row.names = FALSE)
+write.csv(cleaning_summary,
+          here("dataset", "verificacion_gbif", "cleaning_summary_sea10km.csv"),
+          row.names = FALSE)
 
 cat("\nDone! Clean files are in:", clean_dir, "\n")
+print(table(cleaning_summary$status))
 cat("Records with coordinates:", sum(cleaning_summary$n_with_coords),
-    "| kept:", sum(cleaning_summary$n_kept), "\n")
+    "| kept:", sum(cleaning_summary$n_kept, na.rm = TRUE), "\n")
 ```
 
 ## Convertir a GeoPackage
 
+In this step I convert each clean CSV file into a GeoPackage (.gpkg), which is a spatial file that I can use in the map. Each record becomes a point, using its longitude and latitude in the WGS84 system (the one GBIF uses). I also add two columns to each file: the name of the taxon and its category (gypsophile, gypsocline or halogypsophile), so I can separate the groups later.
+
 ```{r}
 
-# ==========================================
-# 1. PROCESAMIENTO DE CSV A GEOPACKAGE (gpkg)
-# ==========================================
+# ==========================================================
+# PASO 5: CONVERTIR ARCHIVOS CSV LIMPIOS A GEOPACKAGES (.gpkg)
+# ==========================================================
 
-# Paso 1: Definir rutas de las carpetas de origen y destino
-carpeta_csv <- here("dataset", "csv_distribution_species_clean")
-carpeta_gpkg <- here("dataset", "gpkg_distribution_species")
+# Carpetas: archivos CSV limpios de entrada, archivos gpkg de salida
+clean_dir <- here("dataset", "csv_distribution_species_clean")
+gpkg_dir  <- here("dataset", "gpkg_distribution_species")
+dir.create(gpkg_dir, showWarnings = FALSE, recursive = TRUE)
 
-# Paso 2: Crear la carpeta de destino para los GeoPackages si no existe previamente
-dir.create(carpeta_gpkg, showWarnings = FALSE, recursive = TRUE)
+csv_files <- list.files(clean_dir, pattern = "\\.csv$", full.names = TRUE)
+if (length(csv_files) == 0) stop("No CSV files found in: ", clean_dir)
 
-# Paso 3: Listar todos los archivos .csv disponibles en la carpeta de origen
-archivos_csv <- list.files(path = carpeta_csv, pattern = "\\.csv$", full.names = TRUE)
+# Quiero incluir la categoría (gypsophile, gypsocline, halogypsophile) dentro de cada gpkg.
+# La obtengo de mi tabla, usando la misma regla de nombres de archivo que en el paso de descarga.
+tabla_final <- read_csv(
+  here("dataset", "verificacion_gbif", "tabla_estado_taxonomico.csv"),
+  show_col_types = FALSE
+)
 
-if(length(archivos_csv) == 0){
-  stop("¡Ojo! No se han encontrado archivos .csv en la carpeta: ", carpeta_csv)
+category_lookup <- tabla_final %>%
+  filter(resultado == "ACCEPTED") %>%
+  distinct(name_found_gbif, .keep_all = TRUE) %>%
+  transmute(
+    taxon = str_remove(str_replace_all(name_found_gbif, "[[:punct:]\\s]+", "_"), "_$"),
+    Category
+  )
+
+for (f in csv_files) {
+  
+  taxon <- tools::file_path_sans_ext(basename(f))
+  cat("Processing:", taxon, "\n")
+  
+  # gbifID como texto para que los números largos nunca cambien
+  datos <- read.csv(f, colClasses = c(gbifID = "character"), encoding = "UTF-8")
+  
+  # Añado el nombre del taxón y su categoría como columnas
+  datos$taxon <- taxon
+  datos$Category <- category_lookup$Category[match(taxon, category_lookup$taxon)]
+  
+  # Tabla -> objeto espacial (sf). WGS84 (EPSG:4326) es el sistema que usa GBIF.
+  datos_sf <- st_as_sf(datos, coords = c("decimalLongitude", "decimalLatitude"), crs = 4326)
+  
+  st_write(datos_sf, file.path(gpkg_dir, paste0(taxon, ".gpkg")), delete_dsn = TRUE, quiet = TRUE)
 }
 
-# Paso 4: Bucle para transformar secuencialmente cada CSV local en GPKG
-for(ruta_archivo in archivos_csv){
-  
-  # Paso 4.1: Extraer el nombre base del archivo sin la ruta ni la extensión
-  nombre_base <- tools::file_path_sans_ext(basename(ruta_archivo))
-  
-  cat("\n====================\n")
-  cat("Procesando archivo local:", nombre_base, "\n")
-  
-  # Paso 4.2: Leer el archivo CSV local
-  datos <- read.csv(ruta_archivo)
-  
-  # Paso 4.3: Comprobar que el archivo contiene filas para procesar
-  if(nrow(datos) == 0){
-    cat("El archivo CSV está vacío, saltando...\n")
-    next
-  }
-  
-  # Paso 4.4: Filtrar la tabla para conservar únicamente las filas con coordenadas válidas
-  datos_limpios <- datos[!is.na(datos$decimalLongitude) & !is.na(datos$decimalLatitude), ]
-  
-  # Paso 4.5: Validar que existan registros espaciales tras el filtrado
-  if(nrow(datos_limpios) == 0){
-    cat("El archivo no tiene coordenadas espaciales utilizables, saltando...\n")
-    next
-  }
-  
-  # Paso 4.6: Convertir el dataframe limpio a objeto espacial (sf) asignando el CRS 4326
-  datos_sf <- st_as_sf(
-    datos_limpios,
-    coords = c("decimalLongitude", "decimalLatitude"),
-    crs = 4326
-  )
-  
-  # Paso 4.7: Definir la ruta física de salida para el nuevo GeoPackage (.gpkg)
-  ruta_salida_gpkg <- here("dataset", "gpkg_distribution_species", paste0(nombre_base, ".gpkg"))
-  
-  # Paso 4.8: Escribir la capa espacial en el disco duro, sobrescribiendo si ya existía
-  st_write(
-    datos_sf,
-    ruta_salida_gpkg,
-    delete_dsn = TRUE,
-    quiet = TRUE
-  )
-  
-  cat("Capa espacial guardada con éxito en:", paste0(nombre_base, ".gpkg"), "\n")
-  
-  # Paso 4.9: Liberar la memoria RAM eliminando los objetos temporales creados
-  rm(datos, datos_limpios, datos_sf)
-  gc()
-}
-
-cat("\n====================\n")
-cat("¡Proceso completado! Todas las capas .gpkg se han generado correctamente.\n")
+cat("\nDone! GeoPackages created:", length(list.files(gpkg_dir, pattern = "\\.gpkg$")),
+    "| clean CSV files:", length(csv_files), "\n")
 ```
 
-Tenemos hasta ahora una carpeta con los geopackage(distribution_species) de cada una de ellas. Yo quiero **eliminar los puntos** que se me salen de las regiones florísticas. Ahora sería sobreponer y recortar.
+Tenemos hasta ahora una carpeta con los geopackage (distribution_species) de cada una de ellas. Yo quiero **eliminar los puntos** que se me salen de las regiones florísticas. Ahora sería sobreponer y recortar.

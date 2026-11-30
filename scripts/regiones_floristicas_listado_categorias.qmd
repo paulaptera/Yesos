@@ -4,7 +4,7 @@ format: pdf
 editor: visual
 ---
 
-Vamos a sacar una lista con las distintas categorías para TODAS Y CADA UNA de las regiones florísticas.
+We are going to generate a list with the different categories for EACH AND EVERY ONE of the floristic regions.
 
 ```{r}
 
