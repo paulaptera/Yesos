@@ -40,7 +40,8 @@ tabla_categorias <- datos %>%
   rename(                               # Renombramos las columnas aquí
     "countries" = ISO3,
     "designation in english" = DESIG_ENG,
-    "original designation" = DESIG
+    "original designation" = DESIG,
+    # añadir aquí lo de la UICN
   )
 
 # 5. Guardar el resultado en formato CSV
