@@ -4,9 +4,11 @@ format: docx
 editor: visual
 ---
 
-## Setup: packages
+## Setup: packages and folders
 
-First, I load the R packages I need.
+First, I load the R packages I need and I define the folders and files that I use in all the steps.
+
+I also create a switch called `run_heavy`. The slow chunks (GBIF queries, downloads, cleaning, GeoPackages) only run when `run_heavy <- TRUE`. With `FALSE`, the document runs only the light chunks (figures and summary), reading the files that I already created, so I never repeat hours of work by mistake.
 
 ```{r}
 library(here)
@@ -24,92 +26,111 @@ library(tools)
 library(tibble)
 library(readxl)
 library(readr)
+
+# TRUE  = run everything (slow: GBIF queries, downloads, cleaning, GeoPackages)
+# FALSE = run only the light chunks, reading the files that already exist
+run_heavy <- FALSE
+
+# Folders and files used in all the steps
+verif_dir       <- here("dataset", "gbif_verification")
+taxa_table_path <- file.path(verif_dir, "taxonomic_status_table.csv")
+raw_dir         <- here("dataset", "csv_distribution_species")          # downloaded from GBIF
+unique_dir      <- here("dataset", "csv_distribution_species_unique")   # without repeated records
+clean_dir       <- here("dataset", "csv_distribution_species_clean")    # after CoordinateCleaner
+gpkg_dir        <- here("dataset", "gpkg_distribution_species")         # GeoPackages
 ```
 
 ## TAXONOMIC VERIFICATION IN GBIF
 
 ### Step 1: Read the taxa list and split each name into its parts
 
-I open the sheet "All taxa" from the dataset. It has 1199 taxa, and I only keep the TAXON column. Then I clean the names and split each one into small pieces: genus, species epithet, subspecies or variety (if there is one), and rank.
+I open the sheet "All taxa" from the dataset. It has 1199 taxa, and I only keep the `TAXON` and `Category` columns. Then I clean the names and split each one into small pieces: genus, species epithet, subspecies or variety (if there is one), and rank.
 
-Some names are written in a special way, for example "aff.", "sp." or hybrids. I don't change or delete them. I just mark them in a new column called "special_name", so I don't send them to GBIF.
+Some names are written in a special way, for example "aff.", "sp." or hybrids. I don't change or delete them. I just mark them in a new column called `special_name`, so I don't send them to GBIF.
 
 ```{r}
+#| eval: !expr run_heavy
+
 # ==========================================================
-# PASO 1: LEER LA LISTA Y SEPARAR CADA NOMBRE EN SUS PIEZAS
+# STEP 1: READ THE LIST AND SPLIT EACH NAME INTO ITS PARTS
 # ==========================================================
 
-# Leo la hoja "All taxa" del excel que me han pasado (el archivo tiene más hojas, pero solo me interesa esta)
+# I read the sheet "All taxa" of the Excel file (the file has more sheets, but I only need this one).
 species_list <- read_excel(
   here("dataset", "World_Gypsum_taxa_list_final_17_nov.xlsx"),
-  sheet = "All taxa"
+  sheet = "All taxa",
+  col_types = "text"   # I read everything as text, so R does not guess the types
 ) %>%
-  # El excel tiene más de 100 columnas y para consultar GBIF solo necesito el nombre. 
-  # Las demás las puedo volver a pegar luego con row_id.
+  # The Excel has more than 100 columns, and to query GBIF I only need the name.
+  # I keep the Category because I want it in all my tables.
   select(TAXON, Category) %>%
   mutate(
-    # Guardo el número de fila para no perder el orden original
+    # I save the row number so I never lose the original order
     row_id = row_number(),
-    # Quito espacios al principio/final y los dobles del medio
+    # I remove spaces at the start/end and double spaces in the middle
     TAXON = str_squish(TAXON),
+    # Same spelling for all the categories: lowercase
     Category = str_squish(tolower(Category))
   )
 
-# Ahora separo el nombre en trozos: género, epíteto, subsp./var., etc.
-# Me quedo solo con las primeras palabras, así la autoría me da igual.
+# Now I split the name into pieces: genus, epithet, subsp./var., etc.
+# I only use the first words, so the author does not matter.
 species_list <- species_list %>%
   mutate(
-    # Género: la primera palabra (empieza por mayúscula)
+    # Genus: the first word (it starts with a capital letter)
     genus = str_extract(TAXON, "^[A-Z][[:alpha:]-]+"),
     
-    # Epíteto de la especie: la palabra que va justo después del género
+    # Species epithet: the word right after the genus
     specificEpithet = str_extract(TAXON, "(?<=^[A-Z][[:alpha:]-]{1,40}\\s)[[:alpha:]-]+"),
     
-    # ¿Es subespecie o variedad? Lo miro buscando " subsp. " o " var. "
+    # Is it a subspecies or a variety? I look for " subsp. " or " var. "
     infra_marker = case_when(
       str_detect(TAXON, "\\ssubsp\\.\\s") ~ "subsp.",
       str_detect(TAXON, "\\svar\\.\\s")   ~ "var.",
       TRUE ~ NA_character_
     ),
     
-    # Si hay subsp./var., cojo la palabra que viene justo después
+    # If there is a subsp./var., I take the word right after it
     infraspecificEpithet = case_when(
       infra_marker == "subsp." ~ str_extract(TAXON, "(?<=subsp\\. )\\S+"),
       infra_marker == "var."   ~ str_extract(TAXON, "(?<=var\\. )\\S+"),
       TRUE ~ NA_character_
     ),
     
-    # El rango es lo que GBIF necesita saber: especie, subespecie o variedad
+    # The rank is what GBIF needs to know: species, subspecies or variety
     rank = if_else(is.na(infra_marker), "SPECIES",
                    if_else(infra_marker == "subsp.", "SUBSPECIES", "VARIETY"))
   )
 
-# Compruebo cuántos taxones voy a procesar
-cat("Total de taxones a comprobar:", nrow(species_list), "\n")
+cat("Total taxa to check:", nrow(species_list), "\n")
 ```
 
 ```{r}
-# Hay nombres que no son una especie "de verdad" y que no tiene sentido
-# buscar en GBIF tal cual. Los marco aquí para tratarlos aparte después.
+#| eval: !expr run_heavy
+
+# Some names are not a "real" species name, and it makes no sense to search them in GBIF as they are.
+# I mark them here, to treat them apart later.
 species_list <- species_list %>%
   mutate(
-    # Los epítetos botánicos van siempre en minúscula, así que paso a minúscula
-    # el infraepíteto (hay un par con mayúscula, como por ejemplo "var. Zaragozae")
+    # Botanical epithets are always lowercase, so I make the infraspecific epithet lowercase
+    # (a couple of names have a capital letter, for example "var. Zaragozae")
     infraspecificEpithet = tolower(infraspecificEpithet),
     
-    # Creamos una columna nueva llamada special_name donde ponemos casos raros
+    # New column special_name, where I write the special cases
     special_name = case_when(
-      # "aff." / "cf." = "afín a" / "comparar con": no es la especie en sí
+      # "aff." / "cf." = "similar to" / "compare with": it is not the species itself
       str_detect(TAXON, "^[A-Z][[:alpha:]-]+\\s+(aff|cf)\\.?\\s") ~ "aff./cf.",
-      # "sp." = especie sin determinar (o sin describir)
+      # "sp." = species not identified (or not described yet)
       str_detect(TAXON, "^[A-Z][[:alpha:]-]+\\s+sp\\.?(\\s|$)")   ~ "sp.",
-      # híbridos con el signo × entre género y epíteto
-      str_detect(TAXON, "^[A-Z][[:alpha:]-]+\\s+[×x]\\s")         ~ "hibrido",
-      # por si queda algún nombre raro al que no le he sacado género o epíteto
-      is.na(genus) | is.na(specificEpithet)                       ~ "no_parseable",
+      # hybrids, with the sign × between genus and epithet
+      str_detect(TAXON, "^[A-Z][[:alpha:]-]+\\s+[×x]\\s")         ~ "hybrid",
+      # in case there is a strange name where I could not get the genus or the epithet
+      is.na(genus) | is.na(specificEpithet)                       ~ "not_parseable",
       TRUE ~ NA_character_
     )
   )
+
+print(table(species_list$special_name, useNA = "ifany"))
 ```
 
 ### Step 2: Helper functions to query GBIF
@@ -125,26 +146,29 @@ Here I only create the tools I will use later, so nothing is sent to GBIF yet. I
 I also save every answer in a "cache", so I never ask GBIF the same question twice.
 
 ```{r}
+#| eval: !expr run_heavy
+
 # ==========================================================
-# PASO 2: FUNCIONES PARA PREGUNTAR A GBIF (Y CACHÉS)
+# STEP 2: FUNCTIONS TO ASK GBIF (AND CACHES)
 # ==========================================================
 
-# Creo tres "cajones" vacíos donde voy guardando lo que GBIF me responde. Si más adelante me hace falta la misma respuesta, 
-# la saco del cajón en vez de volver a preguntar. Se vacían al cerrar R.
-cache_match       <- new.env()   # respuestas de "¿qué nombre es este?"
-cache_hijos       <- new.env()   # nombres aceptados bajo cada especie
-cache_ocurrencias <- new.env()   # nº de registros de cada taxón
+# I create three empty "boxes" where I keep the answers of GBIF. If I need the same answer later,
+# I take it from the box instead of asking again. They are emptied when I close R.
+cache_match    <- new.env()   # answers to "which name is this?"
+cache_children <- new.env()   # accepted names under each species
+cache_counts   <- new.env()   # number of records of each taxon
 
-# --- Función 1: preguntar a GBIF si conoce un nombre ----------------------
-# Le paso género, epíteto, infraepíteto y rango, y GBIF me dice qué taxón del Backbone coincide y si está aceptado o es sinónimo.
+# --- Function 1: ask GBIF if it knows a name ------------------------------
+# I give genus, epithet, infraspecific epithet and rank, and GBIF tells me which taxon of
+# the Backbone matches and whether it is accepted or a synonym.
 match_gbif <- function(genus, specificEpithet, infraspecificEpithet, rank) {
   
-  # Hago una "etiqueta" única con los datos de la pregunta y miro si ya la había hecho antes. Si es así, 
-  # devuelvo la respuesta guardada.
+  # I make a unique "label" with the data of the question and I check if I already asked it.
+  # If so, I return the saved answer.
   key <- paste(genus, specificEpithet, rank, infraspecificEpithet, sep = "|")
   if (exists(key, envir = cache_match)) return(get(key, envir = cache_match))
   
-  # Los datos que le mando a GBIF. strict = "true" para que no me adivine nombres parecidos: o coincide o no coincide.
+  # The data I send to GBIF. strict = "true" so it does not guess similar names.
   params <- list(
     kingdom = "Plantae",
     genus = genus,
@@ -152,121 +176,125 @@ match_gbif <- function(genus, specificEpithet, infraspecificEpithet, rank) {
     rank = rank,
     strict = "true"
   )
-  # El infraepíteto solo se manda si existe (en las especies no hay)
+  # I only send the infraspecific epithet if it exists (species do not have one)
   if (!is.na(infraspecificEpithet)) {
     params$infraspecificEpithet <- infraspecificEpithet
   }
   
-  # Hago la petición. tryCatch es para que, si falla internet o GBIF no contesta, no se pare todo el script: 
-  # simplemente devuelve NULL.
-  resp <- tryCatch(
+  # I make the request. tryCatch is used so the script does not stop if the internet fails
+  # or GBIF does not answer: it just returns NULL.
+  response <- tryCatch(
     httr::GET("https://api.gbif.org/v1/species/match", query = params, httr::timeout(20)),
     error = function(e) NULL
   )
   
-  # Si la respuesta es buena (código 200), convierto el JSON en una lista de R
-  out <- if (is.null(resp) || httr::status_code(resp) != 200) {
+  # If the answer is good (code 200), I convert the JSON into an R list
+  out <- if (is.null(response) || httr::status_code(response) != 200) {
     NULL
   } else {
     tryCatch(
-      jsonlite::fromJSON(httr::content(resp, as = "text", encoding = "UTF-8"), flatten = TRUE),
+      jsonlite::fromJSON(httr::content(response, as = "text", encoding = "UTF-8"), flatten = TRUE),
       error = function(e) NULL
     )
   }
   
-  # La guardo en el cajón y la devuelvo
-  assign(key, out, envir = cache_match)
+  # I only save it in the box if GBIF really answered.
+  # If it failed (NULL), I do not save it, so next time it is asked again.
+  if (!is.null(out)) assign(key, out, envir = cache_match)
   out
 }
 
-# --- Función 2: contar cuántos registros tiene un taxón en GBIF -----------
-# Solo la usaré para los taxones ACEPTADOS.
-contar_ocurrencias <- function(usageKey) {
-  if (is.null(usageKey) || is.na(usageKey)) return(NA_integer_)
+# --- Function 2: count how many records a taxon has in GBIF ---------------
+# I only use it for ACCEPTED taxa.
+count_occurrences <- function(usage_key) {
+  if (is.null(usage_key) || is.na(usage_key)) return(NA_integer_)
   
-  # Otra vez: miro primero si ya lo tengo guardado
-  key <- as.character(usageKey)
-  if (exists(key, envir = cache_ocurrencias)) return(get(key, envir = cache_ocurrencias))
+  # First I check if I already have it saved
+  key <- as.character(usage_key)
+  if (exists(key, envir = cache_counts)) return(get(key, envir = cache_counts))
   
-  # Le pregunto a GBIF cuántas ocurrencias hay para ese taxón
-  resp <- tryCatch(
+  # I ask GBIF how many occurrences there are for that taxon
+  response <- tryCatch(
     httr::GET("https://api.gbif.org/v1/occurrence/count",
-              query = list(taxonKey = usageKey), httr::timeout(20)),
+              query = list(taxonKey = usage_key), httr::timeout(20)),
     error = function(e) NULL
   )
   
-  # La respuesta es directamente un número, así que lo convierto a entero
-  n <- if (is.null(resp) || httr::status_code(resp) != 200) {
+  # The answer is directly a number, so I convert it to integer
+  n <- if (is.null(response) || httr::status_code(response) != 200) {
     NA_integer_
   } else {
-    suppressWarnings(as.integer(httr::content(resp, as = "text", encoding = "UTF-8")))
+    suppressWarnings(as.integer(httr::content(response, as = "text", encoding = "UTF-8")))
   }
   
-  assign(key, n, envir = cache_ocurrencias)
+  assign(key, n, envir = cache_counts)
   n
 }
 
-# --- Función 3: sacar todos los nombres aceptados bajo una especie --------
-# Para la columna "accepted_names_genus_sp": la especie + todas sus subespecies / variedades / formas que GBIF considera
-# válidas. Es lo que me sirve para revisar a mano si el nombre de mi lista cuadra.
-nombres_aceptados_bajo_especie <- function(usageKey_especie) {
-  if (is.null(usageKey_especie) || is.na(usageKey_especie)) return(NA_character_)
+# --- Function 3: get all the accepted names under a species ---------------
+# For the column "accepted_names_genus_sp": the species + all its subspecies / varieties / forms
+# that GBIF considers valid. I use it to check by hand if the name of my list is right.
+accepted_names_under_species <- function(species_key) {
+  if (is.null(species_key) || is.na(species_key)) return(NA_character_)
   
-  key <- as.character(usageKey_especie)
-  if (exists(key, envir = cache_hijos)) return(get(key, envir = cache_hijos))
+  key <- as.character(species_key)
+  if (exists(key, envir = cache_children)) return(get(key, envir = cache_children))
   
-  # Primero miro la propia especie: ¿está aceptada? Si lo está, su nombre va a la lista.
-  resp_sp <- tryCatch(
-    httr::GET(paste0("https://api.gbif.org/v1/species/", usageKey_especie), httr::timeout(20)),
+  # First I look at the species itself: is it accepted? If so, its name goes to the list.
+  species_response <- tryCatch(
+    httr::GET(paste0("https://api.gbif.org/v1/species/", species_key), httr::timeout(20)),
     error = function(e) NULL
   )
-  sp_info <- if (!is.null(resp_sp) && httr::status_code(resp_sp) == 200) {
-    tryCatch(jsonlite::fromJSON(httr::content(resp_sp, as = "text", encoding = "UTF-8"), flatten = TRUE),
-             error = function(e) NULL)
+  species_info <- if (!is.null(species_response) && httr::status_code(species_response) == 200) {
+    tryCatch(
+      jsonlite::fromJSON(httr::content(species_response, as = "text", encoding = "UTF-8"), flatten = TRUE),
+      error = function(e) NULL
+    )
   } else NULL
   
-  nombres <- c()
-  if (!is.null(sp_info) && identical(sp_info$taxonomicStatus, "ACCEPTED")) {
-    nombres <- c(nombres, sp_info$scientificName %||% sp_info$canonicalName)
+  # (%||% means "if there is nothing, use this other thing")
+  names_found <- c()
+  if (!is.null(species_info) && identical(species_info$taxonomicStatus, "ACCEPTED")) {
+    names_found <- c(names_found, species_info$scientificName %||% species_info$canonicalName)
   }
   
-  # Luego pido los "hijos" de la especie (subespecies, variedades, formas)
-  resp_hijos <- tryCatch(
-    httr::GET(paste0("https://api.gbif.org/v1/species/", usageKey_especie, "/children"),
+  # Then I ask for the "children" of the species (subspecies, varieties, forms)
+  children_response <- tryCatch(
+    httr::GET(paste0("https://api.gbif.org/v1/species/", species_key, "/children"),
               query = list(limit = 300), httr::timeout(20)),
     error = function(e) NULL
   )
-  hijos <- if (!is.null(resp_hijos) && httr::status_code(resp_hijos) == 200) {
-    tryCatch(jsonlite::fromJSON(httr::content(resp_hijos, as = "text", encoding = "UTF-8"), flatten = TRUE),
-             error = function(e) NULL)
+  children <- if (!is.null(children_response) && httr::status_code(children_response) == 200) {
+    tryCatch(
+      jsonlite::fromJSON(httr::content(children_response, as = "text", encoding = "UTF-8"), flatten = TRUE),
+      error = function(e) NULL
+    )
   } else NULL
   
-  # A veces GBIF devuelve los hijos como tabla y otras como lista, así que los dejo siempre en forma de tabla para 
-  # poder trabajar igual con ellos
-  resultados_hijos <- NULL
-  if (!is.null(hijos) && !is.null(hijos$results)) {
-    if (is.data.frame(hijos$results)) {
-      resultados_hijos <- hijos$results
-    } else if (is.list(hijos$results) && length(hijos$results) > 0) {
-      resultados_hijos <- tryCatch(dplyr::bind_rows(hijos$results), error = function(e) NULL)
+  # Sometimes GBIF gives the children as a table and sometimes as a list,
+  # so I always make a table to work in the same way
+  children_table <- NULL
+  if (!is.null(children) && !is.null(children$results)) {
+    if (is.data.frame(children$results)) {
+      children_table <- children$results
+    } else if (is.list(children$results) && length(children$results) > 0) {
+      children_table <- tryCatch(dplyr::bind_rows(children$results), error = function(e) NULL)
     }
   }
   
-  # De los hijos me quedo solo con los ACEPTADOS (fuera sinónimos)
-  if (!is.null(resultados_hijos) && NROW(resultados_hijos) > 0 &&
-      all(c("taxonomicStatus", "rank", "scientificName") %in% names(resultados_hijos))) {
-    hijos_aceptados <- resultados_hijos %>%
+  # From the children I keep only the ACCEPTED ones (no synonyms)
+  if (!is.null(children_table) && NROW(children_table) > 0 &&
+      all(c("taxonomicStatus", "rank", "scientificName") %in% names(children_table))) {
+    accepted_children <- children_table %>%
       filter(taxonomicStatus == "ACCEPTED",
              rank %in% c("SUBSPECIES", "VARIETY", "FORM")) %>%
       pull(scientificName)
-    nombres <- c(nombres, hijos_aceptados)
+    names_found <- c(names_found, accepted_children)
   }
   
-  # Lo junto todo en un solo texto separado por " ; " (o NA si no hay nada)
-  out <- if (length(nombres) == 0) NA_character_ else paste(unique(nombres), collapse = " ; ")
-  # Solo guardo en el cajón si GBIF me ha contestado de verdad.
-  # Si ha fallado (NULL), no lo guardo: así la próxima vez se vuelve a intentar.
-  if (!is.null(out)) assign(key, out, envir = cache_match)
+  # I put everything in one text separated by " ; " (or NA if there is nothing)
+  out <- if (length(names_found) == 0) NA_character_ else paste(unique(names_found), collapse = " ; ")
+  assign(key, out, envir = cache_children)
   out
 }
 ```
@@ -281,22 +309,25 @@ The result can be:
 - `NOT_ACCEPTED`: GBIF has this exact name, but it is a synonym or not clear.
 - `NOT_FOUND`: GBIF does not have this name.
 - `QUERY_ERROR`: I could not connect to GBIF.
+- `MANUAL_REVIEW`: special name, I did not search it.
 
 ```{r}
+#| eval: !expr run_heavy
+
 # ==========================================================
-# PASO 3: DECIDIR SI CADA TAXÓN ES ACEPTADO / NO ACEPTADO / NO ENCONTRADO
+# STEP 3: DECIDE IF EACH TAXON IS ACCEPTED / NOT ACCEPTED / NOT FOUND
 # ==========================================================
 
-# Esta función se encarga de UNA fila de mi lista. Le paso las piezas del
-# nombre y me devuelve una fila con el resultado y unas cuantas columnas más.
-procesar_taxon <- function(genus, specificEpithet, infraspecificEpithet, rank,
+# This function takes care of ONE row of my list. I give it the pieces of the name
+# and it returns one row with the result and a few more columns.
+classify_taxon <- function(genus, specificEpithet, infraspecificEpithet, rank,
                            special_name = NA_character_) {
   
-  # 0) Si el nombre es de los raros que marqué en el paso 1 (aff., sp.,    híbrido...), ni pregunto a GBIF: 
-  # lo dejo para revisar a mano.
+  # 0) If the name is one of the special ones that I marked in step 1 (aff., sp., hybrid...),
+  #    I do not even ask GBIF: I leave it for manual review.
   if (!is.na(special_name)) {
     return(tibble(
-      resultado = "MANUAL_REVIEW",
+      result = "MANUAL_REVIEW",
       author_gbif = NA_character_,
       status_gbif = NA_character_,
       n_occurrences = NA_integer_,
@@ -305,187 +336,191 @@ procesar_taxon <- function(genus, specificEpithet, infraspecificEpithet, rank,
     ))
   }
   
-  # 1) Pregunto primero por la ESPECIE (género + epíteto), aunque mi fila sea una subespecie.
-  # Lo hago para sacar todos los nombres aceptados de esa especie y ponerlos en la columna de revisión.
-  match_especie <- match_gbif(genus, specificEpithet, NA_character_, "SPECIES")
+  # 1) I ask first for the SPECIES (genus + epithet), even if my row is a subspecies.
+  #    I do it to get all the accepted names of that species for the review column.
+  species_match <- match_gbif(genus, specificEpithet, NA_character_, "SPECIES")
   
-  usageKey_especie_aceptada <- NA_integer_
-  if (!is.null(match_especie) && !is.null(match_especie$usageKey) &&
-      identical(match_especie$rank, "SPECIES")) {
-    if (identical(match_especie$status, "ACCEPTED")) {
-      # La especie está aceptada: me quedo con su número
-      usageKey_especie_aceptada <- match_especie$usageKey
-    } else if (!is.null(match_especie$acceptedUsageKey)) {
-      # Es un sinónimo: me quedo con el número del nombre válido
-      usageKey_especie_aceptada <- match_especie$acceptedUsageKey
+  accepted_species_key <- NA_integer_
+  if (!is.null(species_match) && !is.null(species_match$usageKey) &&
+      identical(species_match$rank, "SPECIES")) {
+    if (identical(species_match$status, "ACCEPTED")) {
+      # The species is accepted: I keep its number
+      accepted_species_key <- species_match$usageKey
+    } else if (!is.null(species_match$acceptedUsageKey)) {
+      # It is a synonym: I keep the number of the valid name
+      accepted_species_key <- species_match$acceptedUsageKey
     }
   }
   
-  nombres_aceptados <- nombres_aceptados_bajo_especie(usageKey_especie_aceptada)
+  accepted_names <- accepted_names_under_species(accepted_species_key)
   
-  # 2) Ahora pregunto por el taxón EXACTO de mi lista (con su subsp./var. si la tiene). 
-  # En las especies esta pregunta es igual que la anterior, así que la respuesta sale de la caché y no se repite.
-  match_exacto <- match_gbif(genus, specificEpithet, infraspecificEpithet, rank)
+  # 2) Now I ask for the EXACT taxon of my list (with its subsp./var. if it has one).
+  #    For species this question is the same as the previous one, so the answer comes from the cache.
+  exact_match <- match_gbif(genus, specificEpithet, infraspecificEpithet, rank)
   
-  # 3a) Si ni siquiera he podido hablar con GBIF (internet caído, etc.), lo
-  #     marco como error. No quiero decir que la planta no existe si en
-  #     realidad es que no he podido preguntar.
-  if (is.null(match_exacto)) {
+  # 3a) If I could not even talk to GBIF (no internet, etc.), I mark it as an error.
+  #     I do not want to say that the plant does not exist when I just could not ask.
+  if (is.null(exact_match)) {
     return(tibble(
-      resultado = "QUERY_ERROR",
+      result = "QUERY_ERROR",
       author_gbif = NA_character_,
       status_gbif = NA_character_,
       n_occurrences = NA_integer_,
       name_found_gbif = NA_character_,
-      accepted_names_genus_sp = nombres_aceptados
+      accepted_names_genus_sp = accepted_names
     ))
   }
   
-  # 3b) GBIF ha contestado pero dice que no conoce ese nombre: NO_ENCONTRADO
-  if (is.null(match_exacto$usageKey) || identical(match_exacto$matchType, "NONE")) {
+  # 3b) GBIF answered, but it says it does not know that name: NOT_FOUND
+  if (is.null(exact_match$usageKey) || identical(exact_match$matchType, "NONE")) {
     return(tibble(
-      resultado = "NOT_FOUND",
+      result = "NOT_FOUND",
       author_gbif = NA_character_,
       status_gbif = NA_character_,
       n_occurrences = NA_integer_,
       name_found_gbif = NA_character_,
-      accepted_names_genus_sp = nombres_aceptados
+      accepted_names_genus_sp = accepted_names
     ))
   }
   
-  # 4) GBIF ha devuelto algo, pero quiero asegurarme de que es lo que pedí.
-  #    Parto el nombre que me da GBIF en palabras y quito las etiquetas ("subsp.", "var."...) 
-  #    para quedarme solo con género, epíteto e infraepíteto.
-  canonicalName  <- match_exacto$canonicalName %||% NA_character_   # %||% = "si no hay, usa esto otro"
-  canonical_palabras <- if (!is.na(canonicalName)) {
-    palabras <- str_split(str_squish(canonicalName), "\\s+")[[1]]
-    palabras[!tolower(palabras) %in% c("subsp.", "var.", "f.", "forma")]
+  # 4) GBIF gave me something, but I want to be sure that it is what I asked for.
+  #    I split the name from GBIF into words and I remove the labels ("subsp.", "var."...)
+  #    to keep only genus, epithet and infraspecific epithet.
+  canonical_name <- exact_match$canonicalName %||% NA_character_
+  canonical_words <- if (!is.na(canonical_name)) {
+    words <- str_split(str_squish(canonical_name), "\\s+")[[1]]
+    words[!tolower(words) %in% c("subsp.", "var.", "f.", "forma")]
   } else character(0)
   
-  # Comparo con lo que pedí (en minúsculas, para no fallar por mayúsculas):
-  #  - especie: coinciden género y epíteto
-  #  - subsp./var.: coinciden género, epíteto y también el infraepíteto
-  coincide_nombre <- if (rank == "SPECIES") {
-    length(canonical_palabras) >= 2 &&
-      tolower(canonical_palabras[1]) == tolower(genus) &&
-      tolower(canonical_palabras[2]) == tolower(specificEpithet)
+  # I compare with what I asked (in lowercase, so capital letters do not matter):
+  #  - species: genus and epithet are the same
+  #  - subsp./var.: genus, epithet and also the infraspecific epithet are the same
+  name_matches <- if (rank == "SPECIES") {
+    length(canonical_words) >= 2 &&
+      tolower(canonical_words[1]) == tolower(genus) &&
+      tolower(canonical_words[2]) == tolower(specificEpithet)
   } else {
-    length(canonical_palabras) >= 3 &&
-      tolower(canonical_palabras[1]) == tolower(genus) &&
-      tolower(canonical_palabras[2]) == tolower(specificEpithet) &&
-      tolower(canonical_palabras[length(canonical_palabras)]) == tolower(infraspecificEpithet)
+    length(canonical_words) >= 3 &&
+      tolower(canonical_words[1]) == tolower(genus) &&
+      tolower(canonical_words[2]) == tolower(specificEpithet) &&
+      tolower(canonical_words[length(canonical_words)]) == tolower(infraspecificEpithet)
   }
   
-  status_gbif <- match_exacto$status %||% NA_character_
-  scientificName <- match_exacto$scientificName %||% match_exacto$canonicalName %||% NA_character_
+  status_gbif <- exact_match$status %||% NA_character_
+  scientific_name <- exact_match$scientificName %||% exact_match$canonicalName %||% NA_character_
   
-  # La autoría es lo que sobra al quitar el nombre sin autor del nombre completo.
-  # OJO: en subespecies y variedades el nombre completo lleva "subsp." o "var." en medio, 
-  # y el nombre sin autor puede no llevarlo, así que no sirve quitarlo tal cual. Por eso construyo un patrón 
-  # con las palabras del nombre, dejando opcional la etiqueta entre ellas.
+  # The author is what is left when I remove the name without author from the full name.
+  # CAREFUL: in subspecies and varieties the full name has "subsp." or "var." in the middle,
+  # and the name without author may not have it, so I cannot just remove it. That is why I build
+  # a pattern with the words of the name, where the label between them is optional.
   author_gbif <- NA_character_
-  if (!is.na(scientificName) && length(canonical_palabras) >= 2) {
-    patron_nombre <- paste(
-      canonical_palabras,
+  if (!is.na(scientific_name) && length(canonical_words) >= 2) {
+    name_pattern <- paste(
+      canonical_words,
       collapse = "(?:\\s+(?:subsp\\.|var\\.|f\\.))?\\s+"
     )
-    author_gbif <- str_trim(str_remove(str_squish(scientificName), paste0("^", patron_nombre)))
+    author_gbif <- str_trim(str_remove(str_squish(scientific_name), paste0("^", name_pattern)))
   }
-  # Si no queda nada (como en las subespecies autónimas), no hay autor
+  # If nothing is left (like in autonym subspecies), there is no author
   if (!is.na(author_gbif) && author_gbif == "") author_gbif <- NA_character_
   
-  # Si no coincide con lo que pedí, NO_ENCONTRADO, pero guardo qué nombre me dio GBIF para poder mirarlo después.
-  if (!coincide_nombre) {
+  # If it does not match what I asked, NOT_FOUND, but I keep the name that GBIF gave me
+  # so I can look at it later.
+  if (!name_matches) {
     return(tibble(
-      resultado = "NOT_FOUND",
+      result = "NOT_FOUND",
       author_gbif = NA_character_,
       status_gbif = NA_character_,
       n_occurrences = NA_integer_,
-      name_found_gbif = scientificName,
-      accepted_names_genus_sp = nombres_aceptados
+      name_found_gbif = scientific_name,
+      accepted_names_genus_sp = accepted_names
     ))
   }
   
-  # 5) Coincide y está aceptado: ACEPTADO. Aquí sí cuento sus ocurrencias.
+  # 5) It matches and it is accepted: ACCEPTED. Here I do count its occurrences.
   if (identical(status_gbif, "ACCEPTED")) {
-    n_occ <- contar_ocurrencias(match_exacto$usageKey)
+    n_occ <- count_occurrences(exact_match$usageKey)
     return(tibble(
-      resultado = "ACCEPTED",
+      result = "ACCEPTED",
       author_gbif = author_gbif,
       status_gbif = status_gbif,
       n_occurrences = n_occ,
-      name_found_gbif = scientificName,
-      accepted_names_genus_sp = nombres_aceptados
+      name_found_gbif = scientific_name,
+      accepted_names_genus_sp = accepted_names
     ))
   }
   
-  # 6) Coincide pero NO está aceptado (sinónimo, dudoso...): NO_ACEPTADO
+  # 6) It matches but it is NOT accepted (synonym, doubtful...): NOT_ACCEPTED
   tibble(
-    resultado = "NOT_ACCEPTED",
+    result = "NOT_ACCEPTED",
     author_gbif = NA_character_,
     status_gbif = status_gbif,
     n_occurrences = NA_integer_,
-    name_found_gbif = scientificName,
-    accepted_names_genus_sp = nombres_aceptados
+    name_found_gbif = scientific_name,
+    accepted_names_genus_sp = accepted_names
   )
 }
 ```
 
 ### Step 4: Run the classification over the whole list
 
-I use a loop to repeat Step 3 for every taxon in my list. If one row fails, the loop keeps going. At the end, I put everything in one table, "tabla_final", and I count how many taxa are in each group.
+I use a loop to repeat Step 3 for every taxon in my list. If one row fails, the loop keeps going. At the end, I put everything in one table, `taxa_table`, and I count how many taxa are in each group.
 
 ```{r}
+#| eval: !expr run_heavy
+
 # ==========================================================
-# PASO 4: RECORRER LA LISTA Y PROCESAR CADA TAXÓN
+# STEP 4: GO THROUGH THE LIST AND PROCESS EACH TAXON
 # ==========================================================
 
+rows_to_process <- seq_len(nrow(species_list))
 
-filas_a_procesar <- seq_len(nrow(species_list))
+# An empty list with one place for each row I am going to process
+results_list <- vector("list", length(rows_to_process))
 
-# Una lista vacía con un hueco por cada fila que voy a procesar
-resultados <- vector("list", length(filas_a_procesar))
-
-for (k in seq_along(filas_a_procesar)) {
+for (k in seq_along(rows_to_process)) {
   
-  # Cojo la fila que toca y escribo en la consola por dónde voy
-  i <- filas_a_procesar[k]
-  fila <- species_list[i, ]
-  cat(sprintf("[%d/%d] %s\n", k, length(filas_a_procesar), fila$TAXON))
+  # I take the row of this turn and I print where I am
+  i <- rows_to_process[k]
+  row <- species_list[i, ]
+  cat(sprintf("[%d/%d] %s\n", k, length(rows_to_process), row$TAXON))
   
-  # Llamo a la función del paso 3. El tryCatch es una red de seguridad:
-  # si pasa algo inesperado con una fila, no se para todo; esa fila queda
-  # como ERROR_CONSULTA y sigo con la siguiente.
+  # I call the function of step 3. tryCatch is a safety net: if something unexpected
+  # happens with one row, everything does not stop; that row is marked as QUERY_ERROR
+  # and I continue with the next one.
   res <- tryCatch(
-    procesar_taxon(
-      genus = fila$genus,
-      specificEpithet = fila$specificEpithet,
-      infraspecificEpithet = fila$infraspecificEpithet,
-      rank = fila$rank,
-      special_name = fila$special_name
+    classify_taxon(
+      genus = row$genus,
+      specificEpithet = row$specificEpithet,
+      infraspecificEpithet = row$infraspecificEpithet,
+      rank = row$rank,
+      special_name = row$special_name
     ),
-    error = function(e) tibble(
-      resultado = "QUERY_ERROR",
-      author_gbif = NA_character_,
-      status_gbif = NA_character_,
-      n_occurrences = NA_integer_,
-      name_found_gbif = NA_character_,
-      accepted_names_genus_sp = NA_character_
-    )
+    error = function(e) {
+      message("  -> ERROR in this row: ", conditionMessage(e))
+      tibble(
+        result = "QUERY_ERROR",
+        author_gbif = NA_character_,
+        status_gbif = NA_character_,
+        n_occurrences = NA_integer_,
+        name_found_gbif = NA_character_,
+        accepted_names_genus_sp = NA_character_
+      )
+    }
   )
   
-  # Pego los datos de mi lista (TAXON, género...) con el resultado de GBIF
-  resultados[[k]] <- bind_cols(fila, res)
+  # I join the data of my list (TAXON, genus...) with the result from GBIF
+  results_list[[k]] <- bind_cols(row, res)
   
-  # Pausa de 0.1 segundos entre filas para no agobiar a GBIF
+  # Pause of 0.1 seconds between rows to be kind to GBIF
   Sys.sleep(0.1)
 }
 
-# Junto todas las filas en una sola tabla
-tabla_final <- bind_rows(resultados)
+# I join all the rows in one table
+taxa_table <- bind_rows(results_list)
 
-# Un resumen rápido de cuántos hay de cada tipo
-print(table(tabla_final$resultado))
+# A quick summary of how many there are of each type
+print(table(taxa_table$result))
 ```
 
 ### Step 5: Export the results
@@ -498,123 +533,124 @@ I save the final table as a CSV file, ready to open in Excel. The new columns ar
 - `accepted_names_genus_sp`: all the accepted names under that genus and species, so I can check them by hand.
 
 ```{r}
+#| eval: !expr run_heavy
+
 # ==========================================================
-# PASO 5: GUARDAR LA TABLA FINAL
+# STEP 5: SAVE THE FINAL TABLE
 # ==========================================================
 
-# Creo la carpeta de salida
-dir.create(here("dataset", "verificacion_gbif"), showWarnings = FALSE, recursive = TRUE)
+# I create the output folder
+dir.create(verif_dir, showWarnings = FALSE, recursive = TRUE)
 
-# Guardo la tabla en CSV.
-readr::write_excel_csv(
-  tabla_final,
-  here("dataset", "verificacion_gbif", "tabla_estado_taxonomico.csv")
-)
+# I save the table as CSV
+readr::write_excel_csv(taxa_table, taxa_table_path)
 
-# Resumen final: cuántos taxones hay de cada tipo
+# Final summary: how many taxa there are of each type
 cat("\n=========================================\n")
-cat("RESUMEN\n")
-print(table(tabla_final$resultado))
+cat("SUMMARY\n")
+print(table(taxa_table$result))
 cat("=========================================\n")
-cat("Archivo guardado en dataset/verificacion_gbif/tabla_estado_taxonomico.csv\n")
+cat("File saved in:", taxa_table_path, "\n")
 ```
 
-### Summary figure
+### Taxonomic status figures
 
-I make two simple charts that shows how many taxa are in each group, and I save them as an image.
+I make two simple charts that show how many taxa are in each group, and I save them as images.
 
 ```{r}
+# I read the table from the file, so this chunk works without running the previous ones
+taxa_table <- read_csv(taxa_table_path, show_col_types = FALSE)
 
-# 1. Preparamos los datos: contar cuántas especies hay en cada categoría y calcular porcentajes
-datos_quesito <- tabla_final %>%
-  filter(!is.na(resultado) & resultado != "") %>% # Quitamos filas vacías si las hay
-  count(resultado) %>%
+# I count how many taxa there are in each category and I calculate the percentages
+status_counts <- taxa_table %>%
+  filter(!is.na(result) & result != "") %>%
+  count(result) %>%
   mutate(
-    porcentaje = n / sum(n) * 100,
-    etiqueta = paste0(resultado, "\n", n, " (", round(porcentaje, 1), "%)")
+    percentage = n / sum(n) * 100,
+    label = paste0(result, "\n", n, " (", round(percentage, 1), "%)")
   )
 
-# Generamos diagrama de quesitos
-grafico_pie <- ggplot(datos_quesito, aes(x = "", y = n, fill = etiqueta)) +
+# Pie chart (the numbers go in the legend, so the small slices are readable)
+pie_chart <- ggplot(status_counts, aes(x = "", y = n, fill = label)) +
   geom_bar(stat = "identity", width = 1, color = "white") +
   coord_polar("y", start = 0) +
   scale_fill_brewer(palette = "Pastel1") +
   theme_void() +
   labs(
     title = "Taxonomic status in GBIF",
-    fill = "Results"
+    fill = "Result"
   ) +
   theme(
     plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
     legend.position = "right"
   )
 
-# Generamos un gráfico de barras
-grafico_barras <- ggplot(datos_quesito, aes(x = reorder(resultado, n), y = n, fill = resultado)) +
+# Bar chart
+bar_chart <- ggplot(status_counts, aes(x = reorder(result, n), y = n, fill = result)) +
   geom_col(show.legend = FALSE) +
-  geom_text(aes(label = paste0(n, " (", round(porcentaje, 1), "%)")), hjust = -0.1) +
+  geom_text(aes(label = paste0(n, " (", round(percentage, 1), "%)")), hjust = -0.1) +
   coord_flip() +
-  scale_y_continuous(expand = expansion(mult = c(0, 0.2))) +  # un poco de aire para las etiquetas
+  scale_y_continuous(expand = expansion(mult = c(0, 0.2))) +  # some space for the labels
   scale_fill_brewer(palette = "Pastel1") +
   theme_minimal() +
   labs(x = NULL, y = "Number of taxa", title = "Taxonomic status in GBIF")
 
-# Guardamos el gráfico
-ggsave(here("dataset", "verificacion_gbif", "grafico_quesitos_estado_taxonomico.png"),
-       plot = grafico_pie, width = 8, height = 6, dpi = 300)
-ggsave(here("dataset", "verificacion_gbif", "grafico_barras_estado_taxonomico.png"),
-       plot = grafico_barras, width = 8, height = 6, dpi = 300)
+print(bar_chart)
+
+# I save the charts
+ggsave(file.path(verif_dir, "taxonomic_status_pie.png"),
+       plot = pie_chart, width = 8, height = 6, dpi = 300)
+ggsave(file.path(verif_dir, "taxonomic_status_bars.png"),
+       plot = bar_chart, width = 8, height = 6, dpi = 300)
 ```
 
-## Download one CSV per species from GBIF
+## Download one CSV per taxon from GBIF
 
 In this step I connect to GBIF and download the records of every accepted taxon from my list. I only ask for "preserved specimens", which are real specimens kept in herbaria and museums. Each taxon is saved in its own CSV file, all in the same folder.
 
 First, I read the table from the previous step and keep only the taxa marked as `ACCEPTED`. Then I loop over them, ask GBIF for their records and save each file. If a taxon already has its file, I skip it, so I can restart the loop without starting from zero. If the connection fails for a taxon, I note it and continue with the next one. At the end, I print a list of the taxa that failed so I can try them again.
 
 ```{r}
+#| eval: !expr run_heavy
+
 # ==========================================================
-# DESCARGAR UN CSV POR ESPECIE DESDE GBIF
+# DOWNLOAD ONE CSV PER TAXON FROM GBIF
 # ==========================================================
 
-# Leo la tabla del paso anterior
-tabla_final <- read_csv(
-  here("dataset", "verificacion_gbif", "tabla_estado_taxonomico.csv"),
-  show_col_types = FALSE
-)
+# I read the table from the previous step
+taxa_table <- read_csv(taxa_table_path, show_col_types = FALSE)
 
-# Me quedo solo con los nombres aceptados (uno de cada)
-accepted_taxa <- tabla_final %>%
-  filter(resultado == "ACCEPTED") %>%
+# I keep only the accepted names (one of each)
+accepted_taxa <- taxa_table %>%
+  filter(result == "ACCEPTED") %>%
   pull(name_found_gbif) %>%
   unique()
 
-cat("Taxones aceptados a descargar:", length(accepted_taxa), "\n")
+cat("Accepted taxa to download:", length(accepted_taxa), "\n")
 
-# Carpeta donde guardo un CSV por taxón
-out_dir <- here("dataset", "csv_distribution_species")
-dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+# Folder where I save one CSV per taxon
+dir.create(raw_dir, showWarnings = FALSE, recursive = TRUE)
 
-# Aquí guardo los taxones que fallan por la conexión
+# Here I keep the taxa that fail because of the connection
 failed <- character(0)
 
 for (i in seq_along(accepted_taxa)) {
   
   taxon <- accepted_taxa[i]
   
-  # Nombre del archivo a partir del nombre del taxón: los espacios y símbolos pasan a "_"
+  # File name from the taxon name: spaces and symbols become "_"
   file_name <- taxon %>%
     str_replace_all("[[:punct:]\\s]+", "_") %>%
     str_remove("_$")
-  csv_path <- file.path(out_dir, paste0(file_name, ".csv"))
+  csv_path <- file.path(raw_dir, paste0(file_name, ".csv"))
   
-  # Si ya lo he descargado (por ejemplo, tuve que reiniciar el bucle), lo salto
+  # If I already downloaded it (for example, I had to restart the loop), I skip it
   if (file.exists(csv_path)) next
   
   cat(sprintf("[%d/%d] %s\n", i, length(accepted_taxa), taxon))
   
-  # Le pido a GBIF solo especímenes preservados.
-  # Si falla la conexión, tryCatch me devuelve NULL y el bucle sigue.
+  # I ask GBIF only for preserved specimens.
+  # If the connection fails, tryCatch gives me NULL and the loop keeps going.
   occ <- tryCatch(
     occ_search(
       scientificName = taxon,
@@ -625,27 +661,27 @@ for (i in seq_along(accepted_taxa)) {
   )
   
   if (is.null(occ)) {
-    cat("  -> error de conexión\n")
+    cat("  -> connection error\n")
     failed <- c(failed, taxon)
     
   } else if (is.null(occ$data) || nrow(occ$data) == 0) {
-    cat("  -> sin especímenes preservados en GBIF\n")
+    cat("  -> no preserved specimens in GBIF\n")
     
   } else {
     write.csv(occ$data, csv_path, row.names = FALSE, fileEncoding = "UTF-8")
-    cat(sprintf("  -> guardado (%d registros)\n", nrow(occ$data)))
+    cat(sprintf("  -> saved (%d records)\n", nrow(occ$data)))
     
-    # La búsqueda de GBIF no da más de 100.000 registros, así que me aviso
-    if (nrow(occ$data) >= 100000) cat("  -> AVISO: se alcanzó el límite de 100.000, pueden faltar registros\n")
+    # GBIF search cannot give more than 100,000 records, so I warn myself
+    if (nrow(occ$data) >= 100000) cat("  -> WARNING: 100,000 limit reached, records may be missing\n")
   }
   
-  # Pausa corta para no agobiar a los servidores de GBIF
+  # Short pause to be kind to the GBIF servers
   Sys.sleep(0.2)
 }
 
-cat("\n¡Listo! Los archivos CSV están en:", out_dir, "\n")
+cat("\nDone! CSV files are in:", raw_dir, "\n")
 if (length(failed) > 0) {
-  cat("Estos taxones han fallado (vuelve a lanzar el bucle para reintentarlos):\n")
+  cat("These taxa failed (run the loop again to retry them):\n")
   print(failed)
 }
 ```
@@ -653,133 +689,128 @@ if (length(failed) > 0) {
 At the end, I add two columns to the table: `csv_file` (the name of the CSV file of each taxon) and `has_specimens` (TRUE if GBIF has preserved specimens for that taxon, FALSE if not, and NA if the taxon was not accepted and I did not try to download it).
 
 ```{r}
+#| eval: !expr run_heavy
 
 # ==========================================================
-# MARCAR QUÉ TAXONES TIENEN ESPECÍMENES PRESERVADOS
+# MARK WHICH TAXA HAVE PRESERVED SPECIMENS
 # ==========================================================
 
-# Nombre de archivo que debería tener cada taxón aceptado (misma regla que en el bucle de descarga)
-tabla_final <- tabla_final %>%
+taxa_table <- read_csv(taxa_table_path, show_col_types = FALSE)
+
+# File name that each accepted taxon should have (same rule as in the download loop)
+taxa_table <- taxa_table %>%
   mutate(
     csv_file = if_else(
-      resultado == "ACCEPTED",
+      result == "ACCEPTED",
       paste0(str_remove(str_replace_all(name_found_gbif, "[[:punct:]\\s]+", "_"), "_$"), ".csv"),
       NA_character_
     ),
-    # TRUE = tengo su CSV | FALSE = aceptado pero sin especímenes preservados | NA = no se descargó
-    has_specimens = if_else(resultado == "ACCEPTED", csv_file %in% list.files(out_dir), NA)
+    # TRUE = I have its CSV | FALSE = accepted but no preserved specimens | NA = not downloaded
+    has_specimens = if_else(result == "ACCEPTED", csv_file %in% list.files(raw_dir), NA)
   )
 
-# Vuelvo a guardar la tabla para que los pasos siguientes puedan usar las columnas nuevas
-write_excel_csv(
-  tabla_final,
-  here("dataset", "verificacion_gbif", "tabla_estado_taxonomico.csv")
-)
+print(table(taxa_table$has_specimens, useNA = "ifany"))
+
+# I save the table again so the next steps can use the new columns
+write_excel_csv(taxa_table, taxa_table_path)
 ```
 
 ## Make sure each record belongs to only one taxon
 
-Every record in GBIF has its own unique number, called \`gbifID\`. After downloading my taxa, I found that some records appeared in two files at the same time: 303 records in total (0.28% of all records). This happened in only three species that have several varieties in my list: *Anulocaulis leiosolenus*, *Acleisanthes lanceolata* and *Verbesina zaragosana*. For example, a specimen of *Anulocaulis leiosolenus var. gypsogenus* was also in the file of *var.* *leiosolenus*, which is the "nominal" variety, the one that repeats the name of the species. If I did nothing, the same specimen would be drawn in the map for two different taxa.
+Every record in GBIF has its own unique number, called `gbifID`. After downloading my taxa, I found that some records appeared in two files at the same time: 303 records in total (0.28% of all records). This happened in only three species that have several varieties in my list: *Anulocaulis leiosolenus*, *Acleisanthes lanceolata* and *Verbesina zaragosana*. For example, a specimen of *Anulocaulis leiosolenus* var. *gypsogenus* was also in the file of var. *leiosolenus*, which is the "nominal" variety, the one that repeats the name of the species. If I did nothing, the same specimen would be drawn in the map for two different taxa.
 
 To fix it, I use this rule: a record identified as a specific variety belongs to that variety, and not to the nominal one. The code does these steps:
 
-1\. It copies all the downloaded CSV files to a new folder, so the original files are never changed.
+1.  It copies all the downloaded CSV files to a new folder, so the original files are never changed.
+2.  It finds the nominal varieties that have sister varieties in my list.
+3.  It reads the `gbifID` of the records of the sister varieties.
+4.  It removes those records from the copy of the nominal variety.
+5.  It saves a small table with how many records it removed from each file.
+6.  It checks that no `gbifID` is repeated in any file (the result should be 0).
 
-2\. It finds the nominal varieties that have sister varieties in my list.
-
-3\. It reads the \`gbifID\` of the records of the sister varieties.
-
-4\. It removes those records from the copy of the nominal variety.
-
-5\. It saves a small table with how many records it removed from each file.
-
-6\. It checks that no \`gbifID\` is repeated in any file (the result should be 0).
-
-All the other files stay exactly the same. From this point, I use the new folder \`csv_distribution_species_unique\` as the starting data for the next steps.
+I chose this rule myself, and GBIF does not say it is the only possible one. All the other files stay exactly the same. From this point, I use the new folder `csv_distribution_species_unique` as the starting data for the next steps.
 
 ```{r}
+#| eval: !expr run_heavy
 
 # ==========================================================
-# PASO 3: QUE CADA REGISTRO PERTENEZCA A UN SOLO TAXÓN
+# MAKE SURE EACH RECORD BELONGS TO ONLY ONE TAXON
 # ==========================================================
 
-# Al descargar una subespecie o variedad "nominal" (la que repite el nombre de la especie, p. ej. var. leiosolenus), GBIF a veces me da también registros de sus variedades hermanas. Esos registros los quito de la nominal, porque pertenecen a la hermana.
+# When I download a "nominal" subspecies or variety (the one that repeats the name of the species,
+# for example var. leiosolenus), GBIF sometimes gives me also the records of its sister varieties.
+# I remove those records from the nominal one, because they belong to the sister.
 
-raw_dir  <- here("dataset", "csv_distribution_species")
-uniq_dir <- here("dataset", "csv_distribution_species_unique")
-dir.create(uniq_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(unique_dir, showWarnings = FALSE, recursive = TRUE)
 
-tabla_final <- read_csv(
-  here("dataset", "verificacion_gbif", "tabla_estado_taxonomico.csv"),
-  show_col_types = FALSE
-)
+taxa_table <- read_csv(taxa_table_path, show_col_types = FALSE)
 
-# Taxones aceptados que tienen CSV (mismo nombre de archivo que en la descarga)
-taxa <- tabla_final %>%
-  filter(resultado == "ACCEPTED") %>%
+# Accepted taxa that have a CSV (same file name as in the download)
+taxa <- taxa_table %>%
+  filter(result == "ACCEPTED") %>%
   distinct(name_found_gbif, .keep_all = TRUE) %>%
   mutate(
     csv_file = paste0(str_remove(str_replace_all(name_found_gbif, "[[:punct:]\\s]+", "_"), "_$"), ".csv"),
-    parent_species = paste(genus, specificEpithet)   # p. ej. "Anulocaulis leiosolenus"
+    parent_species = paste(genus, specificEpithet)   # for example "Anulocaulis leiosolenus"
   ) %>%
   filter(csv_file %in% list.files(raw_dir))
 
-# Nominales: el infraepíteto es igual que el epíteto de la especie
-nominales <- taxa %>%
+# Nominal taxa: the infraspecific epithet is the same as the species epithet
+nominals <- taxa %>%
   filter(rank != "SPECIES", tolower(infraspecificEpithet) == tolower(specificEpithet))
 
-# Hermanas: el resto de subespecies/variedades de la misma especie
-hermanas <- taxa %>%
+# Sisters: the other subspecies/varieties of the same species
+sisters <- taxa %>%
   filter(rank != "SPECIES", tolower(infraspecificEpithet) != tolower(specificEpithet)) %>%
   group_by(parent_species) %>%
   summarise(sister_files = list(csv_file), .groups = "drop")
 
-to_fix <- nominales %>% inner_join(hermanas, by = "parent_species")
-cat("Taxones nominales con hermanas en mi lista:", nrow(to_fix), "\n")
+to_fix <- nominals %>% inner_join(sisters, by = "parent_species")
+cat("Nominal taxa with sisters in my list:", nrow(to_fix), "\n")
 
-# 1) Copio TODOS los archivos originales a la carpeta nueva, sin tocarlos
-invisible(file.copy(list.files(raw_dir, pattern = "\\.csv$", full.names = TRUE), uniq_dir, overwrite = TRUE))
+# 1) I copy ALL the original files to the new folder, without changing them
+invisible(file.copy(list.files(raw_dir, pattern = "\\.csv$", full.names = TRUE), unique_dir, overwrite = TRUE))
 
-# 2) Solo reescribo los nominales a los que haya que quitar registros
-log_list <- list()
+# 2) I only rewrite the nominal taxa where I have to remove records
+fix_log <- list()
 
 for (i in seq_len(nrow(to_fix))) {
   
-  nom_file <- to_fix$csv_file[i]
+  nominal_file <- to_fix$csv_file[i]
   
-  # Todo como texto, para que números y fechas no cambien al guardar de nuevo
-  datos <- read.csv(file.path(raw_dir, nom_file), colClasses = "character", encoding = "UTF-8")
+  # Everything as text, so numbers and dates do not change when I save the file again
+  records <- read.csv(file.path(raw_dir, nominal_file), colClasses = "character", encoding = "UTF-8")
   
-  # gbifID de todos los registros de sus hermanas
-  sister_ids <- unlist(lapply(to_fix$sister_files[[i]], function(sf) {
-    read_csv(file.path(raw_dir, sf), col_select = gbifID,
+  # gbifID of all the records of its sisters
+  sister_ids <- unlist(lapply(to_fix$sister_files[[i]], function(sister_file) {
+    read_csv(file.path(raw_dir, sister_file), col_select = gbifID,
              col_types = cols(gbifID = col_character()))$gbifID
   }))
   
-  n_before  <- nrow(datos)
-  datos     <- datos[!datos$gbifID %in% sister_ids, ]
-  n_removed <- n_before - nrow(datos)
+  n_before  <- nrow(records)
+  records   <- records[!records$gbifID %in% sister_ids, ]
+  n_removed <- n_before - nrow(records)
   
-  log_list[[i]] <- data.frame(csv_file = nom_file, n_before = n_before,
-                              n_removed = n_removed, n_after = nrow(datos))
-  if (n_removed == 0) next   # no hay solape, dejo el archivo como estaba
+  fix_log[[i]] <- data.frame(csv_file = nominal_file, n_before = n_before,
+                             n_removed = n_removed, n_after = nrow(records))
+  if (n_removed == 0) next   # no overlap, I leave the file as it was
   
-  cat(sprintf("%s: quitados %d de %d registros\n", nom_file, n_removed, n_before))
+  cat(sprintf("%s: removed %d of %d records\n", nominal_file, n_removed, n_before))
   
-  if (nrow(datos) == 0) {
-    file.remove(file.path(uniq_dir, nom_file))   # no le queda nada
+  if (nrow(records) == 0) {
+    file.remove(file.path(unique_dir, nominal_file))   # nothing is left
   } else {
-    write.csv(datos, file.path(uniq_dir, nom_file), row.names = FALSE, fileEncoding = "UTF-8")
+    write.csv(records, file.path(unique_dir, nominal_file), row.names = FALSE, fileEncoding = "UTF-8")
   }
 }
 
-write.csv(bind_rows(log_list), here("dataset", "verificacion_gbif", "gbifID_removed_from_nominal.csv"), row.names = FALSE)
+write.csv(bind_rows(fix_log), file.path(verif_dir, "gbifID_removed_from_nominal.csv"), row.names = FALSE)
 
-# Comprobación: ningún gbifID debería repetirse entre todos los archivos (debe dar 0)
-all_ids <- unlist(lapply(list.files(uniq_dir, pattern = "\\.csv$", full.names = TRUE), function(x) {
+# Check: no gbifID should be repeated among all the files (it should be 0)
+all_ids <- unlist(lapply(list.files(unique_dir, pattern = "\\.csv$", full.names = TRUE), function(x) {
   read_csv(x, col_select = gbifID, col_types = cols(gbifID = col_character()))$gbifID
 }))
-cat("gbifID repetidos entre todos los archivos (debería ser 0):", sum(duplicated(all_ids)), "\n")
+cat("Repeated gbifID among all the files (should be 0):", sum(duplicated(all_ids)), "\n")
 ```
 
 ## Clean the coordinates with CoordinateCleaner
@@ -803,28 +834,19 @@ At the end, I save a summary table. For each taxon, it shows the status (`ok`, `
 For the "seas" test, I use a detailed coastline (Natural Earth, scale 1:10m) and a tolerance of 10 km. Many GBIF records are placed in the centre of a 1 km or 10 km grid cell, so a real coastal plant can end up a few kilometres inside the sea. With this tolerance I keep these records and I still remove clear mistakes, for example points in the middle of the ocean.
 
 ```{r}
+#| eval: !expr run_heavy
 
 # ==========================================================
-# STEP 3: CLEAN COORDINATES WITH COORDINATECLEANER
+# CLEAN COORDINATES WITH COORDINATECLEANER
 # ==========================================================
 
-# Folders: raw CSV files in, clean CSV files out
-raw_dir   <- here("dataset", "csv_distribution_species_unique")
-clean_dir <- here("dataset", "csv_distribution_species_clean")
 dir.create(clean_dir, showWarnings = FALSE, recursive = TRUE)
 
 # I empty the clean folder so no old files stay there from a previous run
-file.remove(list.files(clean_dir, pattern = "\\.csv$", full.names = TRUE))
+invisible(file.remove(list.files(clean_dir, pattern = "\\.csv$", full.names = TRUE)))
 
-# My first summary (sea test without tolerance) keeps a clear name.
-# If it was already renamed, this does nothing.
-old_summary <- here("dataset", "cleaning_summary.csv")
-if (file.exists(old_summary)) {
-  file.rename(old_summary, here("dataset", "verificacion_gbif", "cleaning_summary_sea0.csv"))
-}
-
-csv_files <- list.files(raw_dir, pattern = "\\.csv$", full.names = TRUE)
-if (length(csv_files) == 0) stop("No CSV files found in: ", raw_dir)
+csv_files <- list.files(unique_dir, pattern = "\\.csv$", full.names = TRUE)
+if (length(csv_files) == 0) stop("No CSV files found in: ", unique_dir)
 
 # I download the coastline once, before the loop (scale 10 = most detailed)
 sea_ref <- terra::vect(
@@ -859,7 +881,7 @@ for (f in csv_files) {
   my_tests <- c("zeros", "equal", "capitals", "centroids", "institutions", "seas")
   if (n_unique >= 7) my_tests <- c(my_tests, "outliers")
   
-  # Run the tests. If something fails, I print why and go to the next taxon.
+  # I run the tests. If something fails, I print why and I go to the next taxon.
   res <- tryCatch(
     clean_coordinates(
       x = occ,
@@ -910,11 +932,9 @@ for (f in csv_files) {
   }
 }
 
-# One summary table for all taxa (this one is the 10 km version)
+# One summary table for all the taxa (this is the version with 10 km of tolerance in the sea)
 cleaning_summary <- bind_rows(cleaning_log)
-write.csv(cleaning_summary,
-          here("dataset", "verificacion_gbif", "cleaning_summary_sea10km.csv"),
-          row.names = FALSE)
+write.csv(cleaning_summary, file.path(verif_dir, "cleaning_summary_sea10km.csv"), row.names = FALSE)
 
 cat("\nDone! Clean files are in:", clean_dir, "\n")
 print(table(cleaning_summary$status))
@@ -922,33 +942,28 @@ cat("Records with coordinates:", sum(cleaning_summary$n_with_coords),
     "| kept:", sum(cleaning_summary$n_kept, na.rm = TRUE), "\n")
 ```
 
-## Convertir a GeoPackage
+## Convert to GeoPackage
 
 In this step I convert each clean CSV file into a GeoPackage (.gpkg), which is a spatial file that I can use in the map. Each record becomes a point, using its longitude and latitude in the WGS84 system (the one GBIF uses). I also add two columns to each file: the name of the taxon and its category (gypsophile, gypsocline or halogypsophile), so I can separate the groups later.
 
 ```{r}
+#| eval: !expr run_heavy
 
 # ==========================================================
-# PASO 5: CONVERTIR ARCHIVOS CSV LIMPIOS A GEOPACKAGES (.gpkg)
+# CONVERT CLEAN CSV FILES TO GEOPACKAGES (.gpkg)
 # ==========================================================
 
-# Carpetas: archivos CSV limpios de entrada, archivos gpkg de salida
-clean_dir <- here("dataset", "csv_distribution_species_clean")
-gpkg_dir  <- here("dataset", "gpkg_distribution_species")
 dir.create(gpkg_dir, showWarnings = FALSE, recursive = TRUE)
 
 csv_files <- list.files(clean_dir, pattern = "\\.csv$", full.names = TRUE)
 if (length(csv_files) == 0) stop("No CSV files found in: ", clean_dir)
 
-# Quiero incluir la categoría (gypsophile, gypsocline, halogypsophile) dentro de cada gpkg.
-# La obtengo de mi tabla, usando la misma regla de nombres de archivo que en el paso de descarga.
-tabla_final <- read_csv(
-  here("dataset", "verificacion_gbif", "tabla_estado_taxonomico.csv"),
-  show_col_types = FALSE
-)
+# I want the Category (gypsophile, gypsocline, halogypsophile) inside each gpkg.
+# I take it from my table, with the same file name rule as in the download step.
+taxa_table <- read_csv(taxa_table_path, show_col_types = FALSE)
 
-category_lookup <- tabla_final %>%
-  filter(resultado == "ACCEPTED") %>%
+category_lookup <- taxa_table %>%
+  filter(result == "ACCEPTED") %>%
   distinct(name_found_gbif, .keep_all = TRUE) %>%
   transmute(
     taxon = str_remove(str_replace_all(name_found_gbif, "[[:punct:]\\s]+", "_"), "_$"),
@@ -960,21 +975,151 @@ for (f in csv_files) {
   taxon <- tools::file_path_sans_ext(basename(f))
   cat("Processing:", taxon, "\n")
   
-  # gbifID como texto para que los números largos nunca cambien
-  datos <- read.csv(f, colClasses = c(gbifID = "character"), encoding = "UTF-8")
+  # gbifID as text so the long numbers never change
+  records <- read.csv(f, colClasses = c(gbifID = "character"), encoding = "UTF-8")
   
-  # Añado el nombre del taxón y su categoría como columnas
-  datos$taxon <- taxon
-  datos$Category <- category_lookup$Category[match(taxon, category_lookup$taxon)]
+  # I add the name of the taxon and its category as columns
+  records$taxon <- taxon
+  records$Category <- category_lookup$Category[match(taxon, category_lookup$taxon)]
   
-  # Tabla -> objeto espacial (sf). WGS84 (EPSG:4326) es el sistema que usa GBIF.
-  datos_sf <- st_as_sf(datos, coords = c("decimalLongitude", "decimalLatitude"), crs = 4326)
+  # Table -> spatial object (sf). WGS84 (EPSG:4326) is the system used by GBIF.
+  records_sf <- st_as_sf(records, coords = c("decimalLongitude", "decimalLatitude"), crs = 4326)
   
-  st_write(datos_sf, file.path(gpkg_dir, paste0(taxon, ".gpkg")), delete_dsn = TRUE, quiet = TRUE)
+  st_write(records_sf, file.path(gpkg_dir, paste0(taxon, ".gpkg")), delete_dsn = TRUE, quiet = TRUE)
 }
 
 cat("\nDone! GeoPackages created:", length(list.files(gpkg_dir, pattern = "\\.gpkg$")),
     "| clean CSV files:", length(csv_files), "\n")
 ```
 
-Tenemos hasta ahora una carpeta con los geopackage (distribution_species) de cada una de ellas. Yo quiero **eliminar los puntos** que se me salen de las regiones florísticas. Ahora sería sobreponer y recortar.
+## Summary: how many taxa and records I keep after each filter
+
+I started with 1199 taxa from the original list. In each step I lose some of them, and I count them to know exactly why. I lose taxa when:
+
+1.  **GBIF taxonomy:** the name is a special name (aff., sp., hybrids), GBIF does not find it, or GBIF finds it but it is not an accepted name.
+2.  **Download:** GBIF has no preserved specimens for the taxon.
+3.  **Unique records:** no records are left after removing the ones that belong to a sister variety.
+4.  **CoordinateCleaner:** the taxon has no coordinates, or the tests remove all its records.
+
+For each taxon I save its "fate", which is the first filter that removed it (or "kept" if it reaches the end). With this column I can build the funnel table, I can list the taxa lost in each step, and I can check if one category (gypsophile, gypsocline or halogypsophile) loses more taxa than the others. I do the same count with records instead of taxa.
+
+- `funnel_taxa.csv`: how many taxa I keep and lose at each filter, starting from my original list.
+
+- `funnel_records.csv`: the same funnel, but counting records (specimens) instead of taxa.
+
+- `fate_of_each_taxon.csv`: one row per taxon in my list, with the reason why it stays or is lost.
+
+```{r}
+# ==========================================================
+# FUNNEL: HOW MANY TAXA (AND RECORDS) I KEEP AFTER EACH FILTER
+# ==========================================================
+
+# I read everything from the files, so this chunk works without running the slow ones
+taxa_table <- read_csv(taxa_table_path, show_col_types = FALSE)
+cleaning_summary <- read_csv(file.path(verif_dir, "cleaning_summary_sea10km.csv"), show_col_types = FALSE)
+
+# ---- 1) The fate of each taxon: the first filter that removes it ----
+taxa_fate <- taxa_table %>%
+  mutate(
+    file_taxon = str_remove(csv_file, "\\.csv$"),   # same name as the CSV (only for accepted taxa)
+    # if two names of my list end up in the same accepted GBIF name, the second one is a duplicate
+    duplicated_name = result == "ACCEPTED" & duplicated(paste(result, name_found_gbif))
+  ) %>%
+  left_join(select(cleaning_summary, taxon, status), by = c("file_taxon" = "taxon")) %>%
+  mutate(
+    fate = case_when(
+      result == "MANUAL_REVIEW" ~ "manual_review",
+      result == "NOT_FOUND"     ~ "not_found",
+      result == "NOT_ACCEPTED"  ~ "not_accepted",
+      result == "QUERY_ERROR"   ~ "query_error",
+      duplicated_name           ~ "merged_name",
+      has_specimens %in% FALSE  ~ "no_specimens",
+      is.na(status)             ~ "no_records_left",   # it had a CSV, but it is not in the cleaning summary
+      status == "no_coordinates" ~ "no_coordinates",
+      status == "error"         ~ "cc_error",
+      status == "all_removed"   ~ "cc_all_removed",
+      status == "ok"            ~ "kept",
+      TRUE                      ~ "unclassified"        # if this appears, something is not what I expect
+    )
+  )
+
+if (any(taxa_fate$fate == "unclassified")) warning("Some taxa are unclassified, please check them")
+
+# ---- 2) The funnel: taxa lost and taxa remaining after each filter ----
+steps <- tribble(
+  ~fate,             ~stage,                 ~description,
+  "manual_review",   "1. GBIF taxonomy",     "Special names (aff., sp., hybrids) sent to manual review",
+  "not_found",       "1. GBIF taxonomy",     "Name not found in GBIF (or GBIF gave a different name)",
+  "not_accepted",    "1. GBIF taxonomy",     "Name found, but not accepted (synonym or doubtful)",
+  "query_error",     "1. GBIF taxonomy",     "Could not connect to GBIF",
+  "merged_name",     "1. GBIF taxonomy",     "Several names of my list share the same accepted GBIF name",
+  "no_specimens",    "2. Download",          "No preserved specimens in GBIF (no CSV file)",
+  "no_records_left", "3. Unique records",    "No records left after removing those of sister varieties",
+  "no_coordinates",  "4. CoordinateCleaner", "No records with coordinates",
+  "cc_error",        "4. CoordinateCleaner", "CoordinateCleaner failed",
+  "cc_all_removed",  "4. CoordinateCleaner", "All records removed by the tests"
+)
+
+n_start <- nrow(taxa_table)
+
+funnel_steps <- steps %>%
+  left_join(count(taxa_fate, fate, name = "taxa_lost"), by = "fate") %>%
+  mutate(
+    taxa_lost = coalesce(taxa_lost, 0L),
+    taxa_remaining = n_start - cumsum(taxa_lost)
+  )
+
+funnel <- bind_rows(
+  tibble(stage = "0. Start", description = "Taxa in the original list", taxa_remaining = n_start),
+  funnel_steps
+) %>%
+  mutate(pct_of_original = round(100 * taxa_remaining / n_start, 1)) %>%
+  select(stage, description, taxa_lost, taxa_remaining, pct_of_original)
+
+print(funnel, n = Inf)
+
+# ---- 3) Checks: the end of the funnel must match my files ----
+n_kept <- sum(taxa_fate$fate == "kept")
+n_gpkg <- length(list.files(gpkg_dir, pattern = "\\.gpkg$"))
+cat("\nTaxa at the end of the funnel:", n_kept, "| GeoPackage files:", n_gpkg, "\n")
+
+# Taxa kept, by category (do some categories lose more taxa than others?)
+kept_by_category <- table(Category = taxa_fate$Category, kept = taxa_fate$fate == "kept")
+print(kept_by_category)
+print(round(100 * prop.table(kept_by_category, 1), 1))
+
+# ---- 4) The same funnel, but counting records ----
+count_records <- function(dir) {
+  files <- list.files(dir, pattern = "\\.csv$", full.names = TRUE)
+  sum(vapply(files, function(x) {
+    nrow(read_csv(x, col_select = gbifID, col_types = cols(gbifID = col_character())))
+  }, integer(1)))
+}
+
+n_raw       <- count_records(raw_dir)                  # downloaded from GBIF
+n_input     <- sum(cleaning_summary$n_total)           # after removing records shared with sister varieties
+n_coords    <- sum(cleaning_summary$n_with_coords)     # with coordinates
+n_kept_recs <- sum(cleaning_summary$n_kept, na.rm = TRUE)
+
+records_funnel <- tibble(
+  description = c("Records downloaded from GBIF (preserved specimens)",
+                  "Removed: shared with a sister variety",
+                  "Removed: no coordinates",
+                  "Removed: flagged by CoordinateCleaner"),
+  records_lost = c(NA, n_raw - n_input, n_input - n_coords, n_coords - n_kept_recs)
+) %>%
+  mutate(
+    records_remaining = n_raw - cumsum(coalesce(records_lost, 0L)),
+    pct_of_original = round(100 * records_remaining / n_raw, 1)
+  )
+
+print(records_funnel)
+
+# ---- 5) Save everything ----
+write_excel_csv(funnel, file.path(verif_dir, "funnel_taxa.csv"))
+write_excel_csv(records_funnel, file.path(verif_dir, "funnel_records.csv"))
+write_excel_csv(
+  select(taxa_fate, TAXON, Category, result, name_found_gbif, fate),
+  file.path(verif_dir, "fate_of_each_taxon.csv")
+)
+```

@@ -4,71 +4,96 @@ format: pdf
 editor: visual
 ---
 
-## Crear el buffer
+## Create the buffer
 
-Posteriormente, con esto hecho, ¿deberíamos transformar las **coordenadas de referencia** de cada especie al correspondiente de su país o región florística? Y una vez transformado, vamos a calcular un **buffer** de 250m alrededor de cada punto.
+Now I have one GeoPackage (.gpkg) with the clean points of each taxon. In this step I draw a buffer around every point, which is a small circle with the point in the centre. I need it because a GBIF coordinate is not an exact place: the real plant can be a few metres away. With the buffer, I can later check which taxa overlap with the protected areas and make the diversity map.
+
+The size of the buffer is in metres, and I write it only once at the top (buffer_m). If I change my mind, I only change that number. All the output files include the size in their name, so I can keep buffers of different sizes without mixing them.
 
 ```{r}
-
-## Cargar paquetes ##
-
 library(sf)
 library(here)
 ```
 
 ```{r}
 
-### CARGAMOS ARCHIVOS ####
+# ==========================================================
+# SETTINGS
+# ==========================================================
 
-# Carpetas
-input_dir <- here("dataset", "gpkg_distribution_species")
-output_dir <- here("dataset", "buffer_distribution_species")
+# Size of the buffer in metres (I still have to decide the final value: 100, 200 or 250)
+buffer_m <- 200
 
-# Crear carpeta de salida si no existe
+# Folders
+input_dir  <- here("dataset", "gpkg_distribution_species")     # points of each taxon
+output_dir <- here("dataset", "buffer_distribution_species")   # buffers of each taxon
+
+# I create the output folder if it does not exist
 dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 
-# Listar todos los gpkg
-files <- list.files(
-  input_dir,
-  pattern = "\\.gpkg$",
-  full.names = TRUE
-)
+# I use the spherical geometry of sf (s2), so the distance in metres is correct
+# anywhere in the world and I do not need to change the CRS
+sf::sf_use_s2(TRUE)
 
-for (f in files) {
-
-  cat("\nProcesando:", basename(f), "\n")
-
-  # Leer capa
-  sp <- st_read(f, quiet = TRUE)
-
-  # CRS original
-  crs_original <- st_crs(sp)
-
-  # Pasar a un CRS métrico
-  sp_m <- st_transform(sp, 3857)
-
-  # Buffer de 200 m
-  sp_buffer <- st_buffer(sp_m, dist = 100)
-
-  # Volver al CRS original
-  sp_buffer <- st_transform(sp_buffer, crs_original)
-
-  # Nombre de salida
-  nombre_salida <- paste0(
-    tools::file_path_sans_ext(basename(f)),
-    "_buffer100m.gpkg"
-  )
-
-  # Guardar
-  st_write(
-    sp_buffer,
-    file.path(output_dir, nombre_salida),
-    delete_dsn = TRUE,
-    quiet = TRUE
-  )
-
-  cat("Guardado:", nombre_salida, "\n")
-}
+# List of all the GeoPackages
+files <- list.files(input_dir, pattern = "\\.gpkg$", full.names = TRUE)
+cat("GeoPackages to process:", length(files), "\n")
 ```
 
-Con el .gpkg del buffer de cada especie, ya quedaría la parte de sobreponer a la capa de zonas protegidas y calcular. ¿La capa de zonas protegidas debe contener los paises recortados con la regiones florísticas? ¿Y estas capa debe mantener separados los paises para poder discernir entre uno y otro?
+I do not project the points to a metric CRS (like EPSG:3857) because that CRS stretches the distances far from the equator. For example, at 40° N a "100 m" buffer would be only about 77 m on the ground, and the error is bigger in the north. With s2, the buffer has the same size in metres everywhere, from Spain to Australia.
+
+```{r}
+# ==========================================================
+# BUFFER OF EACH TAXON
+# ==========================================================
+
+buffer_log <- list()
+
+for (f in files) {
+  
+  cat("\nProcessing:", basename(f), "\n")
+  
+  out_name <- paste0(tools::file_path_sans_ext(basename(f)), "_buffer", buffer_m, "m.gpkg")
+  out_path <- file.path(output_dir, out_name)
+  
+  # If this buffer already exists, I skip it (so I can stop and continue later)
+  if (file.exists(out_path)) {
+    cat("Already done, skipped\n")
+    next
+  }
+  
+  result <- tryCatch({
+    
+    # I read the points
+    points <- st_read(f, quiet = TRUE)
+    
+    # I make sure the CRS is longitude/latitude (WGS84)
+    if (is.na(st_crs(points))) st_crs(points) <- 4326
+    if (!st_is_longlat(points)) points <- st_transform(points, 4326)
+    
+    # I draw the buffer around each point
+    buffers <- st_buffer(points, dist = buffer_m)
+    
+    # I save it
+    st_write(buffers, out_path, delete_dsn = TRUE, quiet = TRUE)
+    
+    cat("Saved:", out_name, "(", nrow(buffers), "buffers )\n")
+    data.frame(file = basename(f), n_points = nrow(points), status = "ok")
+    
+  }, error = function(e) {
+    message("  -> ERROR: ", conditionMessage(e))
+    data.frame(file = basename(f), n_points = NA_integer_, status = "error")
+  })
+  
+  buffer_log[[length(buffer_log) + 1]] <- result
+}
+
+# I keep a small log, to know if any file failed
+buffer_log <- do.call(rbind, buffer_log)
+if (!is.null(buffer_log)) print(table(buffer_log$status))
+```
+
+With the buffer of each taxon, the next step is to overlay it with the layer of protected areas and calculate the overlap. Before that, I have to decide two things about the protected areas layer:
+
+- Should it contain the countries clipped with the floristic regions?
+- Should the countries stay separated in the layer, so I can tell one from another?

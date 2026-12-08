@@ -1,0 +1,258 @@
+---
+title: "richness_maps"
+format: html
+editor: visual
+---
+
+## Richness maps
+
+In this step I make a map that shows where my taxa are concentrated. I divide the world into square cells of the same size (10km / 50km), and in each cell I count how many different taxa are present. Cells with many taxa get a strong colour, cells with few taxa get a light colour, and cells with no taxa stay empty.
+
+I count taxa and not records on purpose. Some taxa have hundreds of specimens in the same place, and if I counted records, one very collected taxon would look like a hotspot. With this method, each taxon counts only once in each cell, no matter how many records it has there.
+
+I use the GeoPackages with a 200 m buffer around each record. For each taxon, I find the cells that its buffers touch and I add 1 to those cells. I read one taxon at a time, so I never load all the data together. I make one map for each category: gypsophile, gypsocline and halogypsophile.
+
+Some details:
+
+- **Projection:** I use the Equal Earth projection (EPSG:8857), which keeps the real area. In longitude/latitude, cells get smaller near the poles, so they would not be comparable.
+- **Cell size:** I make the maps with 10 km and 50 km cells. I don't use smaller cells because many herbarium specimens were georeferenced later from the label, and their coordinates can have an error of several kilometres.
+- **Small buffers:** a 200 m buffer is much smaller than a cell, so I count a cell if the buffer touches it, not only if it covers the centre of the cell.
+
+I save each map as a raster file (.tif) in the folder `maps/global_maps`, with the category and the cell size in the name.
+
+```{r}
+
+library(here)
+library(dplyr)
+library(stringr)
+library(readr)
+library(sf)
+library(terra)
+library(ggplot2)
+library(tidyterra)
+```
+
+50 km cells
+
+```{r}
+
+# folder where I keep one buffered gpkg per taxon
+gpkg_folder <- here("dataset", "buffer_distribution_species")
+
+# folder where I save the maps
+results_folder <- here("maps", "global_maps")
+
+# I read my taxa table from the file, so this works even after closing R
+taxa_table <- read_csv(here("dataset", "gbif_verification", "taxonomic_status_table.csv"),
+                       show_col_types = FALSE)
+
+# I use an equal-area projection so every cell has the same real size
+crs_equal_area <- "EPSG:8857"   # Equal Earth
+
+# my empty world grid, with 50 km cells
+world_template <- rast(
+  ext(-17243959, 17243959, -8392928, 8392928),
+  resolution = 50000,
+  crs = crs_equal_area
+)
+
+# this function builds the richness map from a list of gpkg file names
+# I read one gpkg at a time and add it to the total, so I never load everything together
+richness_map <- function(gpkg_files) {
+  richness <- world_template
+  values(richness) <- 0
+  
+  for (gpkg_file in gpkg_files) {
+    file <- file.path(gpkg_folder, gpkg_file)
+    if (!file.exists(file)) next   # taxa lost in the cleaning have no gpkg, I just skip them
+    
+    buffers <- st_read(file, quiet = TRUE) |> st_transform(crs_equal_area)
+    
+    # 1 where the species is, 0 where it is not
+    # touches = TRUE is important: my buffers are tiny compared to the cells
+    presence <- rasterize(vect(buffers), world_template,
+                          field = 1, background = 0, touches = TRUE)
+    
+    richness <- richness + presence
+  }
+  
+  richness[richness == 0] <- NA   # empty cells will look white
+  richness
+}
+
+# one map for each category
+categories <- c("gypsophile", "gypsocline", "halogypsophile")
+
+richness_maps <- lapply(categories, function(cat) {
+  gpkg_files <- taxa_table |>
+    filter(Category == cat, has_specimens) |>
+    distinct(csv_file) |>                          # some names of my list share the same GBIF name
+    pull(csv_file) |>
+    str_replace("\\.csv$", "_buffer200m.gpkg")     # same name as the CSV, plus my buffer suffix
+  richness_map(gpkg_files)
+})
+names(richness_maps) <- categories
+
+# I save the rasters with the cell size in the name, so I don't overwrite the 50 km maps
+for (cat in categories) {
+  writeRaster(richness_maps[[cat]],
+              file.path(results_folder, paste0("richness_", cat,
+                                               "_", cell_size / 1000, "km.tif")),
+              overwrite = TRUE)
+}
+```
+
+10 km cells
+
+```{r}
+# folder where I keep one buffered gpkg per taxon
+gpkg_folder <- here("dataset", "buffer_distribution_species")
+
+# folder where I save the maps
+results_folder <- here("maps", "global_maps")
+
+# I read my taxa table from the file, so this works even after closing R
+taxa_table <- read_csv(here("dataset", "gbif_verification", "taxonomic_status_table.csv"),
+                       show_col_types = FALSE)
+
+# I use an equal-area projection so every cell has the same real size
+crs_equal_area <- "EPSG:8857"   # Equal Earth
+
+# cell size in meters: I change it here and everything else follows
+cell_size <- 10000   # 10 km
+
+# my empty world grid
+world_template <- rast(
+  ext(-17243959, 17243959, -8392928, 8392928),
+  resolution = cell_size,
+  crs = crs_equal_area
+)
+
+# this function builds the richness map from a list of gpkg file names
+# for each taxon I only note the cells it touches, and I add 1 to those cells
+# (much faster than adding a whole world map every time)
+richness_map <- function(gpkg_files) {
+  counts <- numeric(ncell(world_template))   # one counter per cell, all start at 0
+  
+  for (gpkg_file in gpkg_files) {
+    file <- file.path(gpkg_folder, gpkg_file)
+    if (!file.exists(file)) next   # taxa lost in the cleaning have no gpkg, I just skip them
+    
+    buffers <- st_read(file, quiet = TRUE) |> st_transform(crs_equal_area)
+    
+    # the cells touched by the buffers of this taxon (unique, so each taxon counts once per cell)
+    cell_ids <- unique(cells(world_template, vect(buffers), touches = TRUE)[, "cell"])
+    counts[cell_ids] <- counts[cell_ids] + 1
+  }
+  
+  richness <- setValues(world_template, counts)
+  richness[richness == 0] <- NA   # empty cells will look white
+  richness
+}
+
+# one map for each category
+categories <- c("gypsophile", "gypsocline", "halogypsophile")
+
+richness_maps <- lapply(categories, function(cat) {
+  gpkg_files <- taxa_table |>
+    filter(Category == cat, has_specimens) |>
+    distinct(csv_file) |>                          # some names of my list share the same GBIF name
+    pull(csv_file) |>
+    str_replace("\\.csv$", "_buffer200m.gpkg")     # same name as the CSV, plus my buffer suffix
+  richness_map(gpkg_files)
+})
+names(richness_maps) <- categories
+
+# I save the rasters with the cell size in the name, so I don't overwrite the 50 km maps
+for (cat in categories) {
+  writeRaster(richness_maps[[cat]],
+              file.path(results_folder, paste0("richness_", cat,
+                                               "_", cell_size / 1000, "km.tif")),
+              overwrite = TRUE)
+}
+```
+
+## Regional richness maps
+
+The world maps are useful to see the general pattern, but the details are hard to see at that scale. For this reason, I also cut the maps by floristic region. I have 11 regions, each one in its own GeoPackage, and for each region I cut the 10 km and the 50 km maps of the three categories.
+
+To make the maps easy to compare, I use the same colour scale for all the regions. The top of the scale is the highest value of that category in the whole world, so the same colour means the same number of taxa in every region. Most cells have only one or two taxa, so I use a square root scale. In this way, the low values get more different colours and they are easier to see. The numbers in the legend are still the real numbers of taxa.
+
+I save the maps (.tif and .png) in `maps/regional_maps`, in one subfolder for each cell size (`10km` and `50km`).
+
+```{r}
+
+# my folders
+global_folder   <- here("maps", "global_maps")
+regional_folder <- here("maps", "regional_maps")
+regions_folder  <- here("dataset", "floristic_regions")
+
+region_files <- list.files(regions_folder, pattern = "\\.gpkg$", full.names = TRUE)
+categories   <- c("gypsophile", "gypsocline", "halogypsophile")
+
+# cell sizes (in km) of the global maps I already have
+cell_sizes <- c(10, 50)
+
+for (km in cell_sizes) {
+  
+  # one subfolder for each cell size
+  size_folder <- file.path(regional_folder, paste0(km, "km"))
+  dir.create(size_folder, showWarnings = FALSE, recursive = TRUE)
+  
+  # I read the global maps of this cell size, so I don't compute them again
+  global_maps <- lapply(categories, function(cat) {
+    rast(file.path(global_folder, paste0("richness_", cat, "_", km, "km.tif")))
+  })
+  names(global_maps) <- categories
+  
+  # highest richness of each category in the whole world (top of the colour scale)
+  # so all the regions are comparable for the same category and cell size
+  max_richness <- sapply(global_maps, function(r) global(r, "max", na.rm = TRUE)[1, 1])
+  
+  for (region_file in region_files) {
+    
+    # the region name is the file name, for example "Irano-Turanian"
+    region_name <- tools::file_path_sans_ext(basename(region_file))
+    cat(km, "km -", region_name, "\n")
+    
+    # I read the region and put it in the same projection as my maps
+    region <- st_read(region_file, quiet = TRUE) |>
+      st_transform(crs(global_maps[[1]])) |>
+      vect()
+    
+    for (cat in categories) {
+      
+      # crop = cut the rectangle around the region; mask = empty everything outside the region
+      richness_region <- global_maps[[cat]] |>
+        crop(region) |>
+        mask(region)
+      
+      file_base <- paste0("richness_", cat, "_", region_name, "_", km, "km")
+      
+      # I save the regional raster
+      writeRaster(richness_region, file.path(size_folder, paste0(file_base, ".tif")),
+                  overwrite = TRUE)
+      
+      # and I draw the map: grey region in the background, richness on top
+      p <- ggplot() +
+        geom_spatvector(data = region, fill = "grey92", colour = "grey60", linewidth = 0.2) +
+        geom_spatraster(data = richness_region) +
+        scale_fill_viridis_c(
+          option = "magma", direction = -1,
+          begin = 0.1, end = 0.8,      # I cut the very pale end, so 1 taxon is already a visible orange
+          trans = "sqrt",              # more colour difference between the low values (most of my cells)
+          limits = c(1, max_richness[[cat]]),
+          na.value = "transparent", name = "Number of taxa"
+        ) +
+        labs(title = paste0(cat, " richness - ", str_replace_all(region_name, "_", " ")),
+             subtitle = paste0(km, " km cells")) +
+        theme_minimal()
+      
+      ggsave(file.path(size_folder, paste0(file_base, ".png")),
+             plot = p, width = 8, height = 6, dpi = 300)
+    }
+  }
+}
+
+cat("\nDone! Regional maps are in:", regional_folder, "\n")
+```

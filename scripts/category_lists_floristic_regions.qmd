@@ -1,0 +1,108 @@
+---
+title: "category_lists_floristic_regions"
+format: pdf
+editor: visual
+---
+
+We are going to generate a list with the different categories for EACH AND EVERY ONE of the floristic regions.
+
+```{r}
+
+# ==============================================================================
+# EXTRACT PROTECTION CATEGORIES FROM ALL REGIONAL GEOPACKAGES TO CSV
+# ==============================================================================
+
+# Load required packages
+library(sf)
+library(dplyr)
+library(purrr)
+library(here)
+
+# 1. Input geopackages (one per floristic region)
+#    Names are used for the output files and the "region" column
+gpkg_paths <- c(
+  andean_pacific         = here("dataset", "protected_area", "andean_pacific", "protected_andean_pacific_region_floristic.gpkg"),
+  central_australian     = here("dataset", "protected_area", "australia", "protected_central_australian_floristic.gpkg"),
+  southwestern_australian = here("dataset", "protected_area", "australia", "protected_southwestern_asutralian_floristic.gpkg"),
+  c_chilean_w_patagonian = here("dataset", "protected_area", "c_chilean_w_patagonian", "protected_c_chilean_w_patagonian_region_floristic.gpkg"),
+  ethiopian_southarabian = here("dataset", "protected_area", "ethiopian_southarabian", "protected_ethiopian_southarabian_floristic.gpkg"),
+  irano_turanian         = here("dataset", "protected_area", "irano_turanian", "protected_irano_turanian_floristic.gpkg"),
+  karoo_namibian         = here("dataset", "protected_area", "karoo_namibian", "protected_karoo_namibian_floristic.gpkg"),
+  madrean                = here("dataset", "protected_area", "madrean", "protected_madrean_region_floristic.gpkg"),
+  mediterranean          = here("dataset", "protected_area", "mediterranean", "protected_mediterranean_floristic.gpkg"),
+  saharo_sindian         = here("dataset", "protected_area", "saharo_sindian", "protected_saharo_sindian_floristic.gpkg"),
+  western_n_america      = here("dataset", "protected_area", "western_n_america", "protected_western_n_america_region_floristic.gpkg")
+)
+
+# 2. Output folder (created if it does not exist)
+output_dir <- here("dataset", "protected_area", "category_lists")
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+# 3. Function: read one geopackage and return its table of categories
+extract_categories <- function(gpkg_path, region) {
+  
+  if (!file.exists(gpkg_path)) {
+    warning("File not found for region '", region, "': ", gpkg_path)
+    return(NULL)
+  }
+  
+  # Name of the only layer in the file
+  layer_name <- st_layers(gpkg_path)$name[1]
+  
+  # Read only the attribute columns
+  protected_data <- st_read(
+    gpkg_path,
+    query = paste0('SELECT ISO3, DESIG_ENG, DESIG, IUCN_CAT FROM "', layer_name, '"'),
+    quiet = TRUE
+  )
+  if (inherits(protected_data, "sf")) protected_data <- st_drop_geometry(protected_data)
+  
+  # Unique combinations + number of protected areas in each
+  category_table <- protected_data %>%
+    count(ISO3, DESIG_ENG, DESIG, IUCN_CAT, name = "n_areas") %>%
+    arrange(ISO3, DESIG_ENG, IUCN_CAT) %>%
+    mutate(region = region, .before = 1)
+  
+  # Save one CSV per region
+  csv_path <- file.path(output_dir, paste0("list_", region, ".csv"))
+  write.csv(
+    rename(category_table,
+           "countries"              = ISO3,
+           "designation in english" = DESIG_ENG,
+           "original designation"   = DESIG,
+           "IUCN category"          = IUCN_CAT),
+    file = csv_path, row.names = FALSE, fileEncoding = "UTF-8"
+  )
+  
+  message("✔ ", region, ": ", nrow(category_table), " categories saved")
+  category_table
+}
+
+# 4. Run the function on all regions (errors in one region do not stop the rest)
+all_categories <- imap(gpkg_paths, function(path, region) {
+  tryCatch(
+    extract_categories(path, region),
+    error = function(e) {
+      warning("Error in region '", region, "': ", conditionMessage(e))
+      NULL
+    }
+  )
+}) %>%
+  bind_rows()
+
+# 5. Save a combined CSV with all regions together
+all_categories %>%
+  rename(
+    "countries"              = ISO3,
+    "designation in english" = DESIG_ENG,
+    "original designation"   = DESIG,
+    "IUCN category"          = IUCN_CAT
+  ) %>%
+  write.csv(
+    file = file.path(output_dir, "list_all_regions.csv"),
+    row.names = FALSE, fileEncoding = "UTF-8"
+  )
+
+message("Done! ", n_distinct(all_categories$region), " of ", length(gpkg_paths),
+        " regions processed. Files saved to:\n", output_dir)
+```

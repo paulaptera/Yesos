@@ -1,0 +1,12 @@
+﻿"stage","description","taxa_lost","taxa_remaining","pct_of_original"
+"0. Start","Taxa in the original list",NA,1199,100
+"1. GBIF taxonomy","Special names (aff., sp., hybrids) sent to manual review",8,1191,99.3
+"1. GBIF taxonomy","Name not found in GBIF (or GBIF gave a different name)",34,1157,96.5
+"1. GBIF taxonomy","Name found, but not accepted (synonym or doubtful)",88,1069,89.2
+"1. GBIF taxonomy","Could not connect to GBIF",0,1069,89.2
+"1. GBIF taxonomy","Several names of my list share the same accepted GBIF name",0,1069,89.2
+"2. Download","No preserved specimens in GBIF (no CSV file)",54,1015,84.7
+"3. Unique records","No records left after removing those of sister varieties",0,1015,84.7
+"4. CoordinateCleaner","No records with coordinates",131,884,73.7
+"4. CoordinateCleaner","CoordinateCleaner failed",0,884,73.7
+"4. CoordinateCleaner","All records removed by the tests",0,884,73.7

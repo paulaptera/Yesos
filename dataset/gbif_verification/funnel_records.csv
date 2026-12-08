@@ -1,0 +1,5 @@
+﻿"description","records_lost","records_remaining","pct_of_original"
+"Records downloaded from GBIF (preserved specimens)",NA,111632,100
+"Removed: shared with a sister variety",304,111328,99.7
+"Removed: no coordinates",64266,47062,42.2
+"Removed: flagged by CoordinateCleaner",1609,45453,40.7
